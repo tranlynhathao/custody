@@ -26,8 +26,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// The surer of two thresholds would miss more faces; a person removes what is not one.
-const THRESHOLD: f32 = 0.5;
+/// Low on purpose: a person removes a wrong area with one click, while a missed face is a
+/// disclosed identity. The measurement is in `bench/faces`.
+const THRESHOLD: f32 = 0.3;
 const SERVICE: &str = "service";
 
 #[derive(Clone, Copy)]
