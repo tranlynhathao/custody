@@ -189,6 +189,9 @@ pub fn verify(
     check_seen(bundle, &key, &checkpoint, options, &mut report);
     check_histories(&histories, &mut report);
     check_keeping(bundle, &histories, &mut report);
+    if bundle.scope == Scope::Log {
+        check_access(&histories, &mut report);
+    }
     check_scope(bundle, &checkpoint, &histories, &mut report);
     check_contents(bundle, &histories, contents, &mut report);
     report
@@ -433,6 +436,56 @@ fn check_keeping(bundle: &Bundle, histories: &Histories, report: &mut Report) {
             Status::Pass,
             "history.retention",
             format!("{deletions} deletions, none under hold or before its time"),
+        );
+    }
+}
+
+/// Everyone who added, read or exported a file had been given access by an entry of the case.
+/// An account slipped into the database leaves reads that no grant explains.
+fn check_access(histories: &Histories, report: &mut Report) {
+    let mut entries: Vec<&Entry> = histories.values().flatten().map(|(e, _)| e).collect();
+    entries.sort_by_key(|e| e.seq);
+    let mut members: BTreeMap<(&str, &str), &str> = BTreeMap::new();
+    let mut bad = false;
+    for e in entries {
+        let needs: &[&str] = match &e.event {
+            Event::AccessGranted { user, role } => {
+                members.insert((&e.case, user), role);
+                continue;
+            }
+            Event::AccessRevoked { user } => {
+                members.remove(&(e.case.as_str(), user.as_str()));
+                continue;
+            }
+            Event::Received { .. } | Event::Derived { .. } | Event::RegionsSaved { .. } => {
+                &["lead", "contributor"]
+            }
+            Event::Exported { .. } => &["lead"],
+            Event::Viewed { what } if e.item.is_some() && what != "history" => {
+                &["lead", "contributor", "viewer"]
+            }
+            _ => continue,
+        };
+        if !members
+            .get(&(e.case.as_str(), e.actor.as_str()))
+            .is_some_and(|role| needs.contains(role))
+        {
+            report.add(
+                Status::Fail,
+                "history.access",
+                format!(
+                    "entry {}: {} had no access to case {}",
+                    e.seq, e.actor, e.case
+                ),
+            );
+            bad = true;
+        }
+    }
+    if !bad {
+        report.add(
+            Status::Pass,
+            "history.access",
+            "every file was handled by someone the log had let in",
         );
     }
 }

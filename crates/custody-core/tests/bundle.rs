@@ -166,13 +166,17 @@ fn a_cut_log_or_a_fork_is_found_with_an_earlier_checkpoint() {
 }
 
 #[test]
-fn a_whole_log_must_reproduce_the_root() {
+fn a_whole_log_must_reproduce_the_root_and_explain_every_reader() {
     let mut b = bundle();
     b.scope = Scope::Log;
     b.items.clear();
-    assert_eq!(failed(&b, &BTreeMap::new(), None), Vec::<&str>::new());
+    // Nobody was ever granted access in this log.
+    assert_eq!(failed(&b, &BTreeMap::new(), None), ["history.access"]);
     b.entries.pop();
-    assert_eq!(failed(&b, &BTreeMap::new(), None), ["log.root"]);
+    assert_eq!(
+        failed(&b, &BTreeMap::new(), None),
+        ["history.access", "log.root"]
+    );
 }
 
 #[test]
@@ -226,6 +230,10 @@ fn a_deletion_under_hold_or_too_early_is_reported() {
                 proof: vec![],
             })
             .collect();
-        assert_eq!(failed(&b, &BTreeMap::new(), None), expected);
+        let found: Vec<_> = failed(&b, &BTreeMap::new(), None)
+            .into_iter()
+            .filter(|c| *c != "history.access")
+            .collect();
+        assert_eq!(found, expected);
     }
 }

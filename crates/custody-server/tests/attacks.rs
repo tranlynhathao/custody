@@ -199,3 +199,78 @@ async fn an_upload_is_replayed() {
         StatusCode::NOT_FOUND
     );
 }
+
+/// Uploads a file, then lets `before` change the database, then has the records office delete it.
+async fn delete_after(before: &str) -> std::collections::BTreeSet<&'static str> {
+    let s = service().await;
+    s.case("c1").await;
+    let id = s.upload("c1", b"evidence").await;
+    if before.contains("hold_reason") {
+        let reason = Some(serde_json::json!({ "reason": "pending trial" }));
+        assert_eq!(
+            s.call("PUT", &format!("/api/items/{id}/hold"), "rita", reason)
+                .await
+                .status,
+            StatusCode::NO_CONTENT
+        );
+    }
+    s.sql.batch_execute(before).await.unwrap();
+    let reason = Some(serde_json::json!({ "reason": "tidying up" }));
+    assert_eq!(
+        s.call("DELETE", &format!("/api/items/{id}"), "rita", reason)
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    check(&s.full_log().await, &Default::default(), None).failed()
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres"]
+async fn the_operator_lifts_a_hold_or_the_retention_in_the_database() {
+    let found =
+        delete_after("UPDATE items SET hold_reason = NULL, retain_until = '2020-01-01T00:00:00Z'")
+            .await;
+    assert!(
+        found.contains("history.hold") && found.contains("history.retention"),
+        "{found:?}"
+    );
+    let found = delete_after("UPDATE items SET retain_until = '2020-01-01T00:00:00Z'").await;
+    assert_eq!(found.into_iter().collect::<Vec<_>>(), ["history.retention"]);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres"]
+async fn the_operator_slips_an_account_into_a_case() {
+    let s = service().await;
+    s.case("c1").await;
+    let id = s.upload("c1", b"evidence").await;
+    s.sql
+        .batch_execute("INSERT INTO members VALUES ('c1', 'mallory', 'viewer')")
+        .await
+        .unwrap();
+    let got = s
+        .call("GET", &format!("/api/items/{id}/content"), "mallory", None)
+        .await;
+    // The service believes its database and serves the file. The read is logged all the same.
+    assert_eq!(got.status, StatusCode::OK);
+    assert!(check(&s.full_log().await, &Default::default(), None)
+        .failed()
+        .contains("history.access"));
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres"]
+async fn not_found_the_operator_rewrites_everything_with_the_log_key() {
+    // Whoever holds the key and the server can start an empty log and record what they like.
+    // Only a checkpoint that someone else kept shows it.
+    let (real, rewritten) = (service().await, service().await);
+    real.case("c1").await;
+    real.upload("c1", b"what the camera saw").await;
+    rewritten.case("c1").await;
+    rewritten.upload("c1", b"what suits the operator").await;
+    let kept = real.full_log().await.checkpoint;
+    let forged = rewritten.full_log().await;
+    assert!(check(&forged, &Default::default(), None).ok());
+    assert!(!check(&forged, &Default::default(), Some(&kept)).ok());
+}

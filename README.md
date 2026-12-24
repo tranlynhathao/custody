@@ -23,6 +23,22 @@ cargo +nightly fuzz run verify   # needs cargo-fuzz
 
 The compose setup accepts tokens of a built-in test issuer (`custody-server dev-token`). A deployment sets `CUSTODY_OIDC_ISSUER` and `CUSTODY_OIDC_JWKS` to its identity provider.
 
+## Tampering, tried
+
+The attacker in these tests runs the system and can write to the database and the file store ([attacks.rs](crates/custody-server/tests/attacks.rs)).
+
+| Attempt | Outcome |
+|---|---|
+| Edit a log row | `verify` fails (`entry.inclusion`, `log.root`); the service refuses to restart |
+| Swap a file in the store, even with its chunk list | Not served; a bundle holding it fails `content.match` |
+| Cut the end of the log | Restart refused; with the saved checkpoint removed too, only a checkpoint held elsewhere shows it (`seen.consistent`) |
+| Show two people different logs | Found when they compare checkpoints, not before |
+| Lift a hold or retention in the database, then delete | `history.hold`, `history.retention` |
+| Add an account to a case in the database | The file is served to it; the read is logged and `verify` reports `history.access` |
+| Replay an upload, or continue someone else's | Refused |
+| Ask for another case's file | Answered as if it did not exist, and recorded |
+| **Start a new log with the real key and record lies** | **Not detected** without a checkpoint that someone else kept |
+
 ## What it cannot do
 
 - No web interface, video preview or face blurring yet.
