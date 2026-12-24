@@ -1,33 +1,45 @@
 # custody
 
-A chain of custody for video evidence: a court should be able to check that a file is the one that was recorded, and that nobody, the operator of the system included, changed its history unseen.
+[![ci](https://github.com/tranlynhathao/custody/actions/workflows/ci.yml/badge.svg)](https://github.com/tranlynhathao/custody/actions/workflows/ci.yml)
 
-## What works today
+A chain of custody for video evidence. A court should be able to check that a file is the one that was recorded, that every copy and every hidden face can be traced, and that nobody, the operator of the system included, changed the history unseen.
 
-- **The log** (`custody-core`, no I/O): files hashed as a Merkle tree over 1 MiB chunks; every action an entry in an append-only log as in [RFC 6962](https://www.rfc-editor.org/rfc/rfc6962) / [RFC 9162](https://www.rfc-editor.org/rfc/rfc9162); checkpoints as [C2SP signed notes](https://c2sp.org/tlog-checkpoint) (Ed25519).
-- **The verifier** (`custody verify`): checks an exported bundle without any server.
-- **The service** (`custody-server`): [tus 1.0](https://tus.io/protocols/resumable-upload) uploads that resume after a broken connection, OIDC access tokens, roles per case, Postgres, an S3-compatible store. Every read is written to the log before the data is sent.
-- **Keeping and deleting:** retention by kind of case, legal hold on a case or a file, and deletion that removes the content and leaves a signed entry saying what is gone, when and why. `verify` reports a deletion made under a hold or before its time.
+![An item in the web application: a video with the areas to hide drawn on it and their timeline below](docs/images/item.png)
 
-- **Video:** preview and thumbnail by ffmpeg in a limited process; faces found with [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) (MIT) run in pure Rust, joined into tracks that a person corrects; the hidden copy is a new item that the log ties to the original.
-- **Web application:** resumable upload, the case, the areas to hide on a timeline, each item's history with its proofs checked in the browser, export.
-- **Demo** (`demo/`): a real exported bundle and a second verifier in JavaScript. Change a byte or an entry and see which check breaks.
+## What it does
 
-## Run it
+- **Log.** Files are hashed as a Merkle tree over 1 MiB chunks. Every action, reads included, is an entry in an append-only log as in [RFC 6962](https://www.rfc-editor.org/rfc/rfc6962) / [RFC 9162](https://www.rfc-editor.org/rfc/rfc9162); checkpoints are [C2SP signed notes](https://c2sp.org/tlog-checkpoint) (Ed25519).
+- **Offline verification.** `custody verify` checks an exported bundle with no server: signature, inclusion, history, export, files. A second verifier in JavaScript fails the same checks on the same altered bundles.
+- **Service.** Uploads follow [tus 1.0](https://tus.io/protocols/resumable-upload) and resume after a broken connection. Sign-in by OIDC access tokens, roles per case in [one place](crates/custody-server/src/policy.rs), Postgres, an S3-compatible store whose chunks are checked before they are sent.
+- **Faces.** Evidence is untrusted input, so ffmpeg runs limited. [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) (MIT) runs in pure Rust; a person corrects the areas before anything is rendered; the pixelated copy is a new item the log ties to the original.
+- **Keeping.** Retention by kind of case, legal hold, and deletion that removes the content and leaves a signed entry saying what is gone, when and why.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/architecture-dark.svg">
+  <img alt="Officers and investigators use the HTTP API with tokens from an identity provider. The API queues video jobs and records every action in the log writer, which commits to Postgres and saves its last checkpoint outside the database. Files are kept as chunks in an S3 store. An exported bundle is checked without the server by custody verify, for a court, an auditor or the defence." src="docs/diagrams/architecture.svg">
+</picture>
+
+## Try it
+
+The demo needs no service: a real exported bundle in your browser, with buttons that alter it.
 
 ```sh
-docker compose up --build        # Postgres, SeaweedFS and the service on 127.0.0.1:8080
-docker compose exec custody custody-server dev-token --user sam --role supervisor   # paste into the page
-python3 -m http.server -d demo   # the demo, no service needed
-scripts/smoke.sh                 # upload, export, verify offline
-
-cargo test                       # core; service tests are skipped as ignored
-CUSTODY_TEST_DATABASE_URL=postgres://user@127.0.0.1/postgres cargo test -- --include-ignored
-cargo run -p custody-cli -- verify BUNDLE --key LOG_KEY [--seen CHECKPOINT]
-cargo +nightly fuzz run verify   # needs cargo-fuzz
+python3 -m http.server -d demo          # then open http://localhost:8000
 ```
 
-The compose setup accepts tokens of a built-in test issuer (`custody-server dev-token`). A deployment sets `CUSTODY_OIDC_ISSUER` and `CUSTODY_OIDC_JWKS` to its identity provider.
+The whole system, with Postgres and SeaweedFS:
+
+```sh
+docker compose up --build               # http://127.0.0.1:8080
+docker compose exec custody custody-server dev-token --user sam --role supervisor
+scripts/smoke.sh                        # upload, export and verify from the command line
+```
+
+Paste the token into the page. The compose setup accepts tokens of a built-in test issuer; a deployment sets `CUSTODY_OIDC_ISSUER` and `CUSTODY_OIDC_JWKS`.
+
+```sh
+cargo run -p custody-cli -- verify BUNDLE --key LOG_KEY [--seen CHECKPOINT]
+```
 
 ## Tampering, tried
 
@@ -45,16 +57,51 @@ The attacker in these tests runs the system and can write to the database and th
 | Ask for another case's file | Answered as if it did not exist, and recorded |
 | **Start a new log with the real key and record lies** | **Not detected** without a checkpoint that someone else kept |
 
+## How often a face is missed
+
+On a fixed sample of 500 images with 830 faces from [Open Images](https://storage.googleapis.com/openimages/web/index.html), a face counts as left visible when less than 80 % of its annotated box would be pixelated. The service searches the frame and four overlapping quarters at a threshold of 0.3:
+
+| Face height | Faces | Left visible |
+|---|---|---|
+| under 32 px | 38 | **47 %** |
+| 32 to 95 px | 230 | 6.5 % |
+| 96 px and over | 562 | 10.9 % |
+| all | 830 | **11.3 %** |
+
+About one face in nine is missed, and nearly half of the small ones, so **the output is a draft for a person to correct, not a redaction**. These are still photographs, not body-camera footage; in video, tracking covers some frames the detector misses and none of the faces it never finds. [Other settings](bench/faces/results.md), [every face](bench/faces/faces.csv), and the command that repeats it: `python3 bench/faces/measure.py --data DIR` (Apple M1; images CC BY 2.0, annotations CC BY 4.0, neither stored here).
+
 ## What it cannot do
 
-- The detector misses faces, above all small ones and faces seen from the side, and marks things that are not faces. A person has to watch the video.
+- The detector misses faces and marks things that are not faces. A person has to watch the video before a copy leaves.
 - Faces only: voices, name tags, number plates and screens are left as they are.
-- ffmpeg is limited in time, memory and output, and may only read known containers; it is not confined by namespaces or seccomp.
-- One instance only: the log has a single writer.
-- No TLS; put it behind a proxy that does.
-- The log key is a file on the server, and there is no outside witness. The service refuses to start on a log that does not extend the checkpoint it saved, or when that file is gone; whoever runs the server can override this, and then only someone who kept an earlier checkpoint notices.
-- A signed log shows what was recorded, not that the camera recorded the truth.
+- A signed log shows what was recorded, not that the camera recorded the truth. Nothing here signs inside the camera.
+- One log key, no outside witness, one service instance. The key is a file on the server.
+- No TLS of its own; put it behind a proxy that has it.
+- ffmpeg is limited in time, memory and output and may only read known containers; it is not confined by namespaces or seccomp.
+- Not reviewed by anyone outside, and not a certified evidence system.
+
+## Neighbours
+
+[Trillian](https://github.com/google/trillian) and [Sigstore's Rekor](https://docs.sigstore.dev/logging/overview/) are transparency logs of the same family, built to be run at scale and witnessed; custody applies a much smaller one to the handling of evidence. [Axon Evidence](https://www.axon.com/products/axon-evidence) and similar products are the commercial systems agencies use; custody does not replace one. It shows what checking a chain of custody without trusting the operator can look like.
+
+## Development
+
+```sh
+cargo test                              # service tests are listed as ignored without Postgres
+CUSTODY_TEST_DATABASE_URL=postgres://user@127.0.0.1/postgres cargo test -- --include-ignored   # needs ffmpeg
+node demo/test.mjs target/debug/custody # the two verifiers agree
+cargo +nightly fuzz run verify          # needs cargo-fuzz
+scripts/make-sample.sh                  # rebuild the demo bundle against a running service
+```
+
+| Path | Holds |
+|---|---|
+| `crates/custody-core` | hashing, Merkle tree, checkpoints, bundle verification; no I/O |
+| `crates/custody-cli` | `custody verify` |
+| `crates/custody-video` | limited ffmpeg, face detection, tracks, pixelation |
+| `crates/custody-server` | HTTP service |
+| `web`, `demo` | web application and static demo, no build step |
 
 ## Licence
 
-[Apache-2.0](LICENSE)
+[Apache-2.0](LICENSE). The face model is [MIT](crates/custody-video/model/LICENSE); the demo footage is [CC0](demo/footage/SOURCE.md).
