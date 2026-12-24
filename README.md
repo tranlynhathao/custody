@@ -4,29 +4,30 @@ A chain of custody for video evidence: a court should be able to check that a fi
 
 ## What works today
 
-The offline core, in Rust:
-
-- files are hashed as a Merkle tree over 1 MiB chunks;
-- every action is an entry in an append-only log as in [RFC 6962](https://www.rfc-editor.org/rfc/rfc6962) / [RFC 9162](https://www.rfc-editor.org/rfc/rfc9162), with inclusion and consistency proofs;
-- checkpoints are [C2SP signed notes](https://c2sp.org/tlog-checkpoint) (Ed25519);
-- `custody verify` checks a bundle without any server.
-
-It finds an edited or removed entry, a swapped or missing file, a history cut before its export, and, given a checkpoint you saved earlier, a truncated or forked log.
+- **The log** (`custody-core`, no I/O): files hashed as a Merkle tree over 1 MiB chunks; every action an entry in an append-only log as in [RFC 6962](https://www.rfc-editor.org/rfc/rfc6962) / [RFC 9162](https://www.rfc-editor.org/rfc/rfc9162); checkpoints as [C2SP signed notes](https://c2sp.org/tlog-checkpoint) (Ed25519).
+- **The verifier** (`custody verify`): checks an exported bundle without any server.
+- **The service** (`custody-server`): [tus 1.0](https://tus.io/protocols/resumable-upload) uploads that resume after a broken connection, OIDC access tokens, roles per case, Postgres, an S3-compatible store. Every read is written to the log before the data is sent.
 
 ## Run it
 
 ```sh
-cargo test                                  # published vectors, property tests, altered bundles
-cargo run -p custody-cli -- hash FILE
+docker compose up --build        # Postgres, SeaweedFS and the service on 127.0.0.1:8080
+scripts/smoke.sh                 # upload, export, verify offline
+
+cargo test                       # core; service tests are skipped as ignored
+CUSTODY_TEST_DATABASE_URL=postgres://user@127.0.0.1/postgres cargo test -- --include-ignored
 cargo run -p custody-cli -- verify BUNDLE --key LOG_KEY [--seen CHECKPOINT]
-cargo +nightly fuzz run verify              # needs cargo-fuzz
+cargo +nightly fuzz run verify   # needs cargo-fuzz
 ```
+
+The compose setup accepts tokens of a built-in test issuer (`custody-server dev-token`). A deployment sets `CUSTODY_OIDC_ISSUER` and `CUSTODY_OIDC_JWKS` to its identity provider.
 
 ## What it cannot do
 
-- There is no service yet: no upload, no sign-in, no storage, and nothing that writes bundles.
-- Without `--key`, `verify` only shows that a bundle agrees with itself, not who signed it.
-- One log key and no outside witness: a fork is found only by someone who holds an earlier checkpoint.
+- No web interface, video preview or face blurring yet.
+- One instance only: the log has a single writer.
+- No TLS; put it behind a proxy that does.
+- The log key is a file on the server, and there is no outside witness. A rewritten or shortened log is caught by the service only while its saved checkpoint survives; otherwise only by someone who kept an earlier checkpoint.
 - A signed log shows what was recorded, not that the camera recorded the truth.
 
 ## Licence

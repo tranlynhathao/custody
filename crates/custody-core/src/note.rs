@@ -67,6 +67,10 @@ impl VerifierKey {
         &self.name
     }
 
+    pub fn public_bytes(&self) -> [u8; 32] {
+        self.key.to_bytes()
+    }
+
     pub fn encode(&self) -> String {
         let public = self.key.to_bytes();
         let mut data = vec![ED25519];

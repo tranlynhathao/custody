@@ -14,12 +14,33 @@ env:
 jobs:
   check:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 30
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked -- --include-ignored
+        env:
+          CUSTODY_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+
+  compose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: docker compose up --build --detach --wait postgres seaweedfs
+      - run: docker compose up --build --detach custody
+      - run: timeout 120 sh -c 'until curl -sf http://127.0.0.1:8080/health; do sleep 2; done'
+      - run: scripts/smoke.sh
+      - if: failure()
+        run: docker compose logs
 
   fuzz:
     runs-on: ubuntu-latest

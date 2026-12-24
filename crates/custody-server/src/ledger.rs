@@ -1,0 +1,181 @@
+//! The single writer of the log. The database holds the lines; the tree lives in memory
+//! and is compared with the last signed checkpoint before the service accepts anything.
+
+use crate::error::{Error, Result};
+use anyhow::{bail, Context};
+use custody_core::entry::{Entry, Event};
+use custody_core::merkle::{leaf_hash, Hash, Tree};
+use custody_core::note::{Checkpoint, NoteSigner, VerifierKey};
+use deadpool_postgres::Transaction;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use time::format_description::well_known::Rfc3339;
+use tokio::sync::{Mutex, MutexGuard};
+use tokio_postgres::Client;
+
+pub fn now() -> String {
+    let t = time::OffsetDateTime::now_utc();
+    t.replace_nanosecond(0)
+        .unwrap_or(t)
+        .format(&Rfc3339)
+        .expect("a date in this era")
+}
+
+/// What a handler wants recorded; the ledger gives it a number, a time and a link to its history.
+pub struct Draft {
+    pub actor: String,
+    pub case: String,
+    pub item: Option<String>,
+    pub event: Event,
+}
+
+#[derive(Default)]
+struct State {
+    tree: Tree,
+    /// Next position and last leaf of every history.
+    heads: HashMap<String, (u64, String)>,
+    stale: bool,
+}
+
+pub struct Ledger {
+    signer: NoteSigner,
+    /// The last checkpoint, kept outside the database so that cutting rows off is noticed.
+    anchor: Option<PathBuf>,
+    state: Mutex<State>,
+}
+
+async fn load(db: &Client) -> anyhow::Result<State> {
+    let mut state = State::default();
+    for row in db
+        .query("SELECT seq, subject, data FROM log ORDER BY seq", &[])
+        .await?
+    {
+        let (seq, subject, data): (i64, String, String) = (row.get(0), row.get(1), row.get(2));
+        let entry =
+            Entry::decode(&data).with_context(|| format!("log row {seq} is not an entry"))?;
+        if seq as u64 != state.tree.len() || entry.seq != seq as u64 || entry.subject() != subject {
+            bail!("log row {seq} is out of place: rows are missing or were edited");
+        }
+        let (n, prev) = state
+            .heads
+            .get(&subject)
+            .map_or((0, None), |(n, h)| (*n, Some(h.clone())));
+        if entry.n != n || entry.prev != prev {
+            bail!("log row {seq} does not continue the history of {subject}");
+        }
+        let leaf = leaf_hash(data.as_bytes());
+        state.tree.push(leaf);
+        state.heads.insert(subject, (n + 1, hex::encode(leaf)));
+    }
+    Ok(state)
+}
+
+impl Ledger {
+    pub async fn open(
+        db: &Client,
+        signer: NoteSigner,
+        anchor: Option<PathBuf>,
+    ) -> anyhow::Result<Self> {
+        let state = load(db).await?;
+        if let Some(path) = anchor.as_ref().filter(|p| p.exists()) {
+            let seen = Checkpoint::open(&std::fs::read_to_string(path)?, &signer.verifier())
+                .context("the saved checkpoint")?;
+            if state.tree.root_at(seen.size) != Some(seen.root) {
+                bail!(
+                    "the database holds {} entries that do not extend the signed checkpoint of {}: the log was cut or rewritten",
+                    state.tree.len(),
+                    seen.size
+                );
+            }
+        }
+        Ok(Self {
+            signer,
+            anchor,
+            state: Mutex::new(state),
+        })
+    }
+
+    pub fn verifier(&self) -> VerifierKey {
+        self.signer.verifier()
+    }
+
+    /// Takes the write lock. Entries count only after [`Writer::commit`].
+    pub async fn writer(&self, db: &Client) -> Result<Writer<'_>> {
+        let mut state = self.state.lock().await;
+        if state.stale {
+            *state = load(db).await?;
+        }
+        Ok(Writer {
+            ledger: self,
+            state,
+            staged: Vec::new(),
+        })
+    }
+}
+
+pub struct Writer<'a> {
+    ledger: &'a Ledger,
+    state: MutexGuard<'a, State>,
+    staged: Vec<(String, u64, Hash)>,
+}
+
+impl Writer<'_> {
+    pub async fn record(&mut self, tx: &Transaction<'_>, draft: Draft) -> Result<Entry> {
+        let seq = self.state.tree.len() + self.staged.len() as u64;
+        let mut entry = Entry {
+            v: 1,
+            seq,
+            time: now(),
+            actor: draft.actor,
+            case: draft.case,
+            item: draft.item,
+            n: 0,
+            prev: None,
+            event: draft.event,
+        };
+        let subject = entry.subject();
+        if let Some((_, n, leaf)) = self.staged.iter().rev().find(|(s, ..)| *s == subject) {
+            (entry.n, entry.prev) = (n + 1, Some(hex::encode(leaf)));
+        } else if let Some((n, leaf)) = self.state.heads.get(&subject) {
+            (entry.n, entry.prev) = (*n, Some(leaf.clone()));
+        }
+        let data = entry.encode();
+        tx.execute(
+            "INSERT INTO log (seq, subject, data) VALUES ($1, $2, $3)",
+            &[&(seq as i64), &subject, &data],
+        )
+        .await?;
+        self.staged
+            .push((subject, entry.n, leaf_hash(data.as_bytes())));
+        Ok(entry)
+    }
+
+    /// Commits the transaction, then adds its entries to the tree and saves the new checkpoint.
+    pub async fn commit(&mut self, tx: Transaction<'_>) -> Result<()> {
+        // If the outcome of the commit is unknown, the next writer reads the log again.
+        self.state.stale = true;
+        tx.commit().await?;
+        for (subject, n, leaf) in self.staged.drain(..) {
+            self.state.tree.push(leaf);
+            self.state.heads.insert(subject, (n + 1, hex::encode(leaf)));
+        }
+        self.state.stale = false;
+        if let Some(path) = &self.ledger.anchor {
+            let temporary = path.with_extension("new");
+            std::fs::write(&temporary, self.checkpoint())
+                .and_then(|()| std::fs::rename(&temporary, path))
+                .map_err(|e| Error::Internal(anyhow::anyhow!("save the checkpoint: {e}")))?;
+        }
+        Ok(())
+    }
+
+    pub fn tree(&self) -> &Tree {
+        &self.state.tree
+    }
+
+    pub fn checkpoint(&self) -> String {
+        self.ledger
+            .signer
+            .checkpoint(self.state.tree.len(), &self.state.tree.root())
+    }
+}

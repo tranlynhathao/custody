@@ -1,0 +1,49 @@
+# For trying the service on one machine: it accepts tokens of the built-in test issuer
+# and listens on the loopback interface only.
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: custody
+      POSTGRES_PASSWORD: custody
+    volumes: [postgres:/var/lib/postgresql/data]
+    healthcheck:
+      test: [CMD, pg_isready, -U, custody]
+      interval: 2s
+      retries: 30
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:3.80
+    command: server -dir=/data -s3
+    volumes: [seaweedfs:/data]
+    healthcheck:
+      test: [CMD, wget, -q, --spider, "http://127.0.0.1:9333/cluster/status"]
+      interval: 2s
+      retries: 30
+
+  bucket:
+    image: curlimages/curl:8.11.1
+    depends_on:
+      seaweedfs: { condition: service_healthy }
+    command: --retry 30 --retry-delay 2 --retry-all-errors -sf -X PUT http://seaweedfs:8333/custody
+
+  custody:
+    build: .
+    depends_on:
+      postgres: { condition: service_healthy }
+      bucket: { condition: service_completed_successfully }
+    environment:
+      DATABASE_URL: postgres://custody:custody@postgres/custody
+      CUSTODY_STORE: s3://custody
+      AWS_ENDPOINT: http://seaweedfs:8333
+      AWS_ALLOW_HTTP: "true"
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: local
+      AWS_SECRET_ACCESS_KEY: local
+    volumes: [keys:/var/lib/custody]
+    ports: ["127.0.0.1:8080:8080"]
+
+volumes:
+  postgres:
+  seaweedfs:
+  keys:

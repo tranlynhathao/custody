@@ -1,0 +1,196 @@
+//! The attacker here runs the system: they can write to the database and to the file store.
+//! Every test either shows the attack refused or found, or states where it is not.
+
+mod common;
+
+use axum::body::Body;
+use axum::http::StatusCode;
+use common::*;
+use custody_core::merkle::leaf_hash;
+use custody_server::App;
+use object_store::{path::Path, ObjectStore, PutPayload};
+
+async fn operator(s: &Service, statements: &str) {
+    let off = "ALTER TABLE log DISABLE TRIGGER log_append_only;";
+    s.sql
+        .batch_execute(&format!("{off} {statements}"))
+        .await
+        .unwrap();
+}
+
+async fn restart(s: &Service) -> anyhow::Result<()> {
+    App::new(config(&s.database_url, s.store.clone(), s.anchor.clone()))
+        .await
+        .map(drop)
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres"]
+async fn the_operator_edits_a_row() {
+    let s = service().await;
+    s.case("c1").await;
+    let id = s.upload("c1", b"evidence").await;
+
+    // By accident: the database refuses.
+    assert!(s
+        .sql
+        .batch_execute("UPDATE log SET data = data")
+        .await
+        .is_err());
+    // On purpose: the trigger goes, and the tree finds it.
+    operator(
+        &s,
+        "UPDATE log SET data = replace(data, '\"actor\":\"olga\"', '\"actor\":\"oleg\"')",
+    )
+    .await;
+    let (bundle, files) = s.export("c1", &[&id]).await;
+    assert!(check(&bundle, &files, None)
+        .failed()
+        .contains("entry.inclusion"));
+    assert!(check(&s.full_log().await, &Default::default(), None)
+        .failed()
+        .contains("log.root"));
+    assert!(restart(&s).await.is_err());
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres"]
+async fn the_operator_swaps_a_file_in_the_store() {
+    let s = service().await;
+    s.case("c1").await;
+    let data = footage(3000);
+    let id = s.upload("c1", &data).await;
+    let mut other = data.clone();
+    other[100] ^= 1;
+    let key = Path::from(format!("items/{id}/00000000"));
+    s.store
+        .put(&key, PutPayload::from(other.clone()))
+        .await
+        .unwrap();
+
+    // The chunk is checked before it is sent.
+    let got = s
+        .call("GET", &format!("/api/items/{id}/content"), "vic", None)
+        .await;
+    assert_ne!(got.body, other);
+    assert!(got.body.is_empty());
+
+    // Rewriting the chunk list too does not help: the root is in the log.
+    let hash = leaf_hash(&other);
+    s.sql
+        .execute(
+            "UPDATE chunks SET hash = $1 WHERE item_id = $2",
+            &[&hash.as_slice(), &id],
+        )
+        .await
+        .unwrap();
+    let got = s
+        .call("GET", &format!("/api/items/{id}/content"), "vic", None)
+        .await;
+    assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR);
+
+    // And a bundle handed over with the other file fails offline.
+    let s = service().await;
+    s.case("c1").await;
+    let id = s.upload("c1", &data).await;
+    let (bundle, mut files) = s.export("c1", &[&id]).await;
+    files.insert(id, other);
+    assert_eq!(
+        check(&bundle, &files, None)
+            .failed()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        ["content.match"]
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres"]
+async fn the_operator_cuts_the_end_of_the_log() {
+    let s = service().await;
+    s.case("c1").await;
+    let id = s.upload("c1", b"evidence").await;
+    s.call("GET", &format!("/api/items/{id}/content"), "vic", None)
+        .await;
+    let seen = s.call("GET", "/api/log/checkpoint", "vic", None).await;
+    let seen = String::from_utf8(seen.body.to_vec()).unwrap();
+
+    operator(&s, "DELETE FROM log WHERE seq = (SELECT max(seq) FROM log)").await;
+    // The service compares with the checkpoint it keeps outside the database.
+    assert!(restart(&s).await.is_err());
+    // Not found by the service if the operator removes that file too ...
+    std::fs::remove_file(&s.anchor).unwrap();
+    let app = App::new(config(&s.database_url, s.store.clone(), s.anchor.clone()))
+        .await
+        .unwrap();
+    let cut = Service {
+        router: custody_server::router(app.clone()),
+        app,
+        ..s
+    };
+    let log = cut.full_log().await;
+    // ... nor by the shortened log on its own. A checkpoint held by someone else finds it.
+    // (Reading the log added one entry, so the sizes match again and the trees differ.)
+    assert!(check(&log, &Default::default(), None).ok());
+    assert!(check(&log, &Default::default(), Some(&seen))
+        .failed()
+        .contains("seen.consistent"));
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres"]
+async fn two_people_are_shown_different_logs() {
+    let (one, two) = (service().await, service().await);
+    one.case("c1").await;
+    two.case("c2").await;
+    let shown_to_one = one.full_log().await;
+    let shown_to_two = two.full_log().await;
+    // Each is consistent alone.
+    assert!(check(&shown_to_one, &Default::default(), None).ok());
+    assert!(check(&shown_to_two, &Default::default(), None).ok());
+    // Comparing checkpoints shows the fork.
+    let report = check(
+        &shown_to_one,
+        &Default::default(),
+        Some(&shown_to_two.checkpoint),
+    );
+    assert!(
+        report.failed().contains("seen.consistent"),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres"]
+async fn an_upload_is_replayed() {
+    let s = service().await;
+    s.case("c1").await;
+    let location = s
+        .create_upload("c1", "olga", 8)
+        .await
+        .header("location")
+        .to_string();
+    assert_eq!(
+        s.patch(&location, "olga", 0, Body::from("evidence"))
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    let before = s.full_log().await.entries.len();
+    for offset in [0, 8] {
+        assert_eq!(
+            s.patch(&location, "olga", offset, Body::from("evidence"))
+                .await
+                .status,
+            StatusCode::CONFLICT
+        );
+    }
+    // Only the read of the log above was added.
+    assert_eq!(s.full_log().await.entries.len(), before + 1);
+    // Someone else cannot continue or inspect another person's upload.
+    assert_eq!(
+        s.patch(&location, "sam", 8, Body::empty()).await.status,
+        StatusCode::NOT_FOUND
+    );
+}

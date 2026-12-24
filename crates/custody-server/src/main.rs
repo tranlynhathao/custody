@@ -1,0 +1,160 @@
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use custody_core::note::NoteSigner;
+use custody_server::auth::{Auth, DevIssuer};
+use custody_server::retention::Retention;
+use custody_server::{router, App, Config};
+use object_store::aws::AmazonS3Builder;
+use object_store::local::LocalFileSystem;
+use object_store::ObjectStore;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the service.
+    Serve(Box<Serve>),
+    /// Print a sign-in token from the local test issuer. Not for real use.
+    DevToken {
+        #[arg(long, env = "CUSTODY_DATA", default_value = "data")]
+        data: PathBuf,
+        #[arg(long)]
+        user: String,
+        #[arg(long = "role")]
+        roles: Vec<String>,
+        #[arg(long, default_value_t = 8)]
+        hours: i64,
+    },
+}
+
+#[derive(clap::Args)]
+struct Serve {
+    #[arg(long, env = "CUSTODY_LISTEN", default_value = "127.0.0.1:8080")]
+    listen: String,
+    #[arg(long, env = "DATABASE_URL")]
+    database_url: String,
+    /// Keys and the last checkpoint.
+    #[arg(long, env = "CUSTODY_DATA", default_value = "data")]
+    data: PathBuf,
+    /// `s3://bucket` or a directory. S3 takes its endpoint and keys from the usual AWS variables.
+    #[arg(long, env = "CUSTODY_STORE", default_value = "data/store")]
+    store: String,
+    #[arg(long, env = "CUSTODY_ORIGIN", default_value = "custody.example/log")]
+    origin: String,
+    /// The identity provider. Without it the local test issuer is used.
+    #[arg(long, env = "CUSTODY_OIDC_ISSUER", requires = "jwks")]
+    issuer: Option<String>,
+    #[arg(long, env = "CUSTODY_OIDC_JWKS", requires = "issuer")]
+    jwks: Option<String>,
+    #[arg(long, env = "CUSTODY_OIDC_AUDIENCE", default_value = DevIssuer::AUDIENCE)]
+    audience: String,
+    #[arg(long, env = "CUSTODY_RETENTION")]
+    retention: Option<String>,
+    #[arg(long, env = "CUSTODY_MAX_UPLOAD", default_value_t = 20 << 30)]
+    max_upload: u64,
+}
+
+/// A 32-byte secret, created on first use and readable only by its owner.
+fn seed(path: &Path) -> Result<[u8; 32]> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if !path.exists() {
+        std::fs::create_dir_all(path.parent().context("a key path has a directory")?)?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(hex::encode(rand::random::<[u8; 32]>()).as_bytes())?;
+    }
+    let text = std::fs::read_to_string(path)?;
+    hex::decode(text.trim())?
+        .try_into()
+        .ok()
+        .with_context(|| format!("{} is not a 32-byte key", path.display()))
+}
+
+fn store(spec: &str) -> Result<Arc<dyn ObjectStore>> {
+    if let Some(bucket) = spec.strip_prefix("s3://") {
+        return Ok(Arc::new(
+            AmazonS3Builder::from_env()
+                .with_bucket_name(bucket)
+                .build()?,
+        ));
+    }
+    if spec.contains("://") {
+        bail!("the store is s3://bucket or a directory");
+    }
+    std::fs::create_dir_all(spec)?;
+    Ok(Arc::new(LocalFileSystem::new_with_prefix(spec)?))
+}
+
+async fn serve(args: Serve) -> Result<()> {
+    let signer = NoteSigner::new(&args.origin, seed(&args.data.join("log.key"))?)?;
+    let auth = match (&args.issuer, &args.jwks) {
+        (Some(issuer), Some(jwks)) => Auth::load(issuer, &args.audience, jwks).await?,
+        _ => {
+            tracing::warn!(
+                "no identity provider is set: tokens of the local test issuer are accepted"
+            );
+            let issuer = DevIssuer {
+                seed: seed(&args.data.join("dev-issuer.key"))?,
+            };
+            Auth::with_keys(DevIssuer::ISSUER, &args.audience, issuer.jwks())
+        }
+    };
+    let retention = match &args.retention {
+        Some(text) => Retention::parse(text).context("retention is kind=days,kind=keep")?,
+        None => Retention::default(),
+    };
+    tracing::info!("log key: {}", signer.verifier().encode());
+    std::fs::write(args.data.join("log.pub"), signer.verifier().encode())?;
+    let app = App::new(Config {
+        database_url: args.database_url,
+        store: store(&args.store)?,
+        auth,
+        signer,
+        anchor: Some(args.data.join("checkpoint")),
+        retention,
+        max_upload: args.max_upload,
+    })
+    .await?;
+    let listener = tokio::net::TcpListener::bind(&args.listen).await?;
+    tracing::info!("listening on {}", args.listen);
+    axum::serve(listener, router(app))
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    match Cli::parse().command {
+        Command::Serve(args) => {
+            tracing_subscriber::fmt().init();
+            serve(*args).await
+        }
+        Command::DevToken {
+            data,
+            user,
+            roles,
+            hours,
+        } => {
+            let issuer = DevIssuer {
+                seed: seed(&data.join("dev-issuer.key"))?,
+            };
+            let roles: Vec<&str> = roles.iter().map(String::as_str).collect();
+            println!("{}", issuer.token(&user, &roles, hours * 3600)?);
+            Ok(())
+        }
+    }
+}

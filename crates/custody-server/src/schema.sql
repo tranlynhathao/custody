@@ -1,0 +1,62 @@
+CREATE TABLE IF NOT EXISTS log (
+    seq BIGINT PRIMARY KEY,
+    subject TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS log_subject ON log (subject, seq);
+
+-- A guard against mistakes. Whoever owns the database can remove it; the signed tree is what detects that.
+CREATE OR REPLACE FUNCTION log_is_append_only() RETURNS trigger LANGUAGE plpgsql AS
+$$ BEGIN RAISE EXCEPTION 'the log is append-only'; END $$;
+DROP TRIGGER IF EXISTS log_append_only ON log;
+CREATE TRIGGER log_append_only BEFORE UPDATE OR DELETE OR TRUNCATE ON log
+    FOR EACH STATEMENT EXECUTE FUNCTION log_is_append_only();
+
+CREATE TABLE IF NOT EXISTS cases (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    hold_reason TEXT
+);
+CREATE TABLE IF NOT EXISTS members (
+    case_id TEXT NOT NULL REFERENCES cases,
+    user_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    PRIMARY KEY (case_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS uploads (
+    id TEXT PRIMARY KEY,
+    case_id TEXT NOT NULL REFERENCES cases,
+    actor TEXT NOT NULL,
+    name TEXT NOT NULL,
+    media_type TEXT NOT NULL,
+    length BIGINT NOT NULL,
+    received BIGINT NOT NULL DEFAULT 0,
+    done BOOLEAN NOT NULL DEFAULT FALSE
+);
+CREATE TABLE IF NOT EXISTS chunks (
+    item_id TEXT NOT NULL,
+    idx BIGINT NOT NULL,
+    hash BYTEA NOT NULL,
+    PRIMARY KEY (item_id, idx)
+);
+CREATE TABLE IF NOT EXISTS items (
+    id TEXT PRIMARY KEY,
+    case_id TEXT NOT NULL REFERENCES cases,
+    name TEXT NOT NULL,
+    media_type TEXT NOT NULL,
+    size BIGINT NOT NULL,
+    chunk_size INTEGER NOT NULL,
+    root TEXT NOT NULL,
+    source_item TEXT REFERENCES items,
+    created_at TEXT NOT NULL,
+    hold_reason TEXT,
+    retain_until TEXT,
+    deleted_at TEXT
+);
+CREATE TABLE IF NOT EXISTS exports (
+    id TEXT PRIMARY KEY,
+    case_id TEXT NOT NULL REFERENCES cases,
+    actor TEXT NOT NULL,
+    bundle TEXT NOT NULL
+);
