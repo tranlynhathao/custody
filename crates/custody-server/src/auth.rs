@@ -7,14 +7,14 @@ use anyhow::{anyhow, Context};
 use axum::extract::FromRequestParts;
 use axum::http::{header, request::Parts};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use jsonwebtoken::jwk::JwkSet;
+use jsonwebtoken::jwk::{Jwk, JwkSet};
 use jsonwebtoken::{
     decode, decode_header, Algorithm, DecodingKey, EncodingKey, Header, Validation,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Principal {
@@ -36,7 +36,9 @@ pub struct Auth {
     issuer: String,
     audience: String,
     jwks_url: Option<String>,
-    keys: Mutex<(JwkSet, Option<Instant>)>,
+    keys: RwLock<JwkSet>,
+    /// Held while the key set is fetched; holds the time of the last attempt.
+    refresh: Mutex<Option<Instant>>,
 }
 
 impl Auth {
@@ -45,13 +47,18 @@ impl Auth {
             issuer: issuer.into(),
             audience: audience.into(),
             jwks_url: None,
-            keys: Mutex::new((keys, None)),
+            keys: RwLock::new(keys),
+            refresh: Mutex::new(None),
         }
     }
 
-    /// `jwks` is a URL or a file.
+    /// `jwks` is a file or a URL. Plain `http` is accepted only from this machine.
     pub async fn load(issuer: &str, audience: &str, jwks: &str) -> anyhow::Result<Self> {
-        if jwks.starts_with("https://") || jwks.starts_with("http://") {
+        if jwks.contains("://") {
+            anyhow::ensure!(
+                safe_url(jwks),
+                "the key set must come over https (or http from localhost): {jwks}"
+            );
             let keys = fetch(jwks).await?;
             return Ok(Self {
                 jwks_url: Some(jwks.into()),
@@ -66,23 +73,21 @@ impl Auth {
         Ok(Self::with_keys(issuer, audience, keys))
     }
 
-    async fn key(&self, kid: &str) -> Option<jsonwebtoken::jwk::Jwk> {
-        let mut guard = self.keys.lock().await;
-        if guard.0.find(kid).is_none() {
-            // An issuer rotates its keys; ask again, but not for every unknown token.
-            if let Some(url) = &self.jwks_url {
-                if guard
-                    .1
-                    .is_none_or(|t| t.elapsed() > Duration::from_secs(60))
-                {
-                    guard.1 = Some(Instant::now());
-                    if let Ok(keys) = fetch(url).await {
-                        guard.0 = keys;
-                    }
-                }
+    async fn key(&self, kid: &str) -> Option<Jwk> {
+        if let Some(key) = self.keys.read().await.find(kid) {
+            return Some(key.clone());
+        }
+        // An issuer rotates its keys. Only tokens with an unknown key wait for the new set,
+        // and the issuer is asked at most once a minute.
+        let url = self.jwks_url.as_ref()?;
+        let mut last = self.refresh.lock().await;
+        if last.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+            *last = Some(Instant::now());
+            if let Ok(keys) = fetch(url).await {
+                *self.keys.write().await = keys;
             }
         }
-        guard.0.find(kid).cloned()
+        self.keys.read().await.find(kid).cloned()
     }
 
     pub async fn verify(&self, token: &str) -> Option<Principal> {
@@ -113,9 +118,19 @@ impl Auth {
     }
 }
 
+fn safe_url(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| match u.scheme() {
+        "https" => true,
+        "http" => matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
+        _ => false,
+    })
+}
+
 async fn fetch(url: &str) -> anyhow::Result<JwkSet> {
+    // A redirect could lead back to plain http.
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     Ok(client
         .get(url)
@@ -178,5 +193,28 @@ impl DevIssuer {
         };
         jsonwebtoken::encode(&header, &claims, &EncodingKey::from_ed_der(&der))
             .map_err(|e| anyhow!(e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn keys_are_not_fetched_over_an_open_network_in_clear() {
+        for ok in [
+            "https://idp.example/keys",
+            "http://127.0.0.1:9000/keys",
+            "http://localhost/keys",
+            "http://[::1]/keys",
+        ] {
+            assert!(super::safe_url(ok), "{ok}");
+        }
+        for bad in [
+            "http://idp.example/keys",
+            "http://127.0.0.1.example/keys",
+            "http://localhost@idp.example/",
+            "ftp://x/y",
+        ] {
+            assert!(!super::safe_url(bad), "{bad}");
+        }
     }
 }
