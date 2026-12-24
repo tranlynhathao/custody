@@ -1,0 +1,21 @@
+[package]
+name = "custody-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+custody-core = { path = "../crates/custody-core" }
+serde_json = "1"
+
+[[bin]]
+name = "verify"
+path = "fuzz_targets/verify.rs"
+test = false
+doc = false
+
+[workspace]
