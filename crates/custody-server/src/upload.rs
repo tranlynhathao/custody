@@ -272,7 +272,7 @@ impl App {
     }
 
     /// Turns a complete upload into an item and records that it was received.
-    async fn finish_upload(&self, id: &str) -> Result<()> {
+    async fn finish_upload(self: &Arc<Self>, id: &str) -> Result<()> {
         let mut db = self.db.get().await?;
         let mut log = self.ledger.writer(&db).await?;
         let tx = db.transaction().await?;
@@ -311,6 +311,7 @@ impl App {
         .await?;
         tx.execute("UPDATE uploads SET done = TRUE WHERE id = $1", &[&id])
             .await?;
+        let is_video = file.media_type.starts_with("video/");
         let retention = Event::RetentionSet {
             policy: kind,
             until: retain_until,
@@ -324,6 +325,13 @@ impl App {
             };
             log.record(&tx, draft).await?;
         }
-        log.commit(tx).await
+        log.commit(tx).await?;
+        drop(log);
+        drop(db);
+        if is_video {
+            self.start_job(crate::media::Kind::Preview, id, &actor)
+                .await?;
+        }
+        Ok(())
     }
 }

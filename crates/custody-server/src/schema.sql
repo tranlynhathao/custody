@@ -60,3 +60,18 @@ CREATE TABLE IF NOT EXISTS exports (
     actor TEXT NOT NULL,
     bundle TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY,
+    item_id TEXT NOT NULL REFERENCES items,
+    kind TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    status TEXT NOT NULL,
+    error TEXT,
+    result_item TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS regions (
+    item_id TEXT PRIMARY KEY REFERENCES items,
+    found TEXT,
+    reviewed TEXT
+);

@@ -57,6 +57,11 @@ pub enum Event {
     RegionsSaved {
         sha256: String,
     },
+    /// The copies made for the player, by their SHA-256.
+    PreviewMade {
+        preview_sha256: String,
+        thumbnail_sha256: String,
+    },
     Viewed {
         what: String,
     },

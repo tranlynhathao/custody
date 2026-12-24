@@ -12,6 +12,8 @@ axum = "0.8"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 custody-core.workspace = true
+custody-video = { path = "../custody-video" }
+sha2.workspace = true
 deadpool-postgres = "0.14"
 futures = "0.3"
 hex.workspace = true

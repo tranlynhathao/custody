@@ -6,10 +6,12 @@ pub mod error;
 pub mod export;
 pub mod keeping;
 pub mod ledger;
+pub mod media;
 pub mod policy;
 pub mod retention;
 pub mod store;
 pub mod upload;
+pub mod web;
 
 use crate::api::{Item, ITEM_COLUMNS};
 use crate::auth::{Auth, Principal};
@@ -52,6 +54,8 @@ pub struct App {
     pub retention: Retention,
     pub max_upload: u64,
     uploading: Mutex<HashSet<String>>,
+    /// Video work is heavy: one job at a time.
+    pub media: tokio::sync::Semaphore,
 }
 
 pub fn new_id() -> String {
@@ -101,7 +105,13 @@ impl App {
             retention: config.retention,
             max_upload: config.max_upload,
             uploading: Mutex::default(),
+            media: tokio::sync::Semaphore::new(1),
         });
+        // Jobs that were running when the service stopped will not finish.
+        let client = app.db.get().await?;
+        let interrupted = "UPDATE jobs SET status = 'failed', error = 'the service stopped' WHERE status IN ('queued', 'running')";
+        client.execute(interrupted, &[]).await?;
+        drop(client);
         app.purge_unfinished()
             .await
             .map_err(anyhow::Error::new)
@@ -262,7 +272,10 @@ impl App {
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/health", get(|| async { "ok" }))
+        .merge(web::routes())
         .route("/api/me", get(api::me))
+        .route("/api/log/key", get(export::key))
+        .route("/api/items/{id}/jobs", get(media::jobs))
         .route("/api/cases", get(api::cases).post(api::open_case))
         .route("/api/cases/{id}", get(api::case))
         .route(
@@ -282,6 +295,14 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route("/api/items/{id}/retention", put(keeping::set_retention))
         .route("/api/retention/due", get(keeping::due))
+        .route("/api/items/{id}/detect", post(media::detect))
+        .route(
+            "/api/items/{id}/regions",
+            get(media::regions).put(media::save_regions),
+        )
+        .route("/api/items/{id}/redactions", post(media::redact))
+        .route("/api/items/{id}/preview", get(media::preview))
+        .route("/api/items/{id}/thumbnail", get(media::thumbnail))
         .route("/api/items/{id}/content", get(api::content))
         .route("/api/log/checkpoint", get(export::checkpoint))
         .route("/api/log/consistency", get(export::consistency))

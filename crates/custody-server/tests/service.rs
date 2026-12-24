@@ -216,3 +216,20 @@ async fn only_tokens_of_the_issuer_are_accepted() {
         StatusCode::UNAUTHORIZED
     );
 }
+
+#[tokio::test]
+#[ignore = "needs Postgres"]
+async fn the_client_is_served_with_a_content_policy() {
+    let s = service().await;
+    for path in ["/", "/app.js", "/app.css", "/verify.js"] {
+        let got = s
+            .send(Request::get(path).body(Body::empty()).unwrap())
+            .await;
+        assert_eq!(got.status, StatusCode::OK, "{path}");
+        assert!(
+            got.header("content-security-policy")
+                .starts_with("default-src 'self'"),
+            "{path}"
+        );
+    }
+}

@@ -300,3 +300,8 @@ pub async fn full_log(State(app): State<Arc<App>>, who: Principal) -> Result<Jso
         consistency: vec![],
     }))
 }
+
+/// The key that checkpoints are signed with. A careful reader gets it from somewhere else too.
+pub async fn key(State(app): State<Arc<App>>, _who: Principal) -> Json<Value> {
+    Json(json!({ "key": app.ledger.verifier().encode() }))
+}

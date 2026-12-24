@@ -244,6 +244,9 @@ pub async fn delete(
         &[&id, &time],
     )
     .await?;
+    // Areas found in a deleted video say where people stood in it.
+    tx.execute("DELETE FROM regions WHERE item_id = $1", &[&id])
+        .await?;
     log.record(
         &tx,
         Draft {
@@ -272,6 +275,7 @@ impl App {
             .await?;
         let count = (row.get::<_, i64>(0) as u64).div_ceil(crate::store::CHUNK);
         self.chunks.delete(id, count).await?;
+        self.delete_derived(id).await?;
         db.execute("DELETE FROM chunks WHERE item_id = $1", &[&id])
             .await?;
         Ok(())
