@@ -1,0 +1,564 @@
+//! A bundle is everything needed to check some items without the service.
+
+use crate::content::ContentDigest;
+use crate::entry::{Entry, Event, FileRecord};
+use crate::merkle::{leaf_hash, verify_consistency, verify_inclusion, Hash, Tree};
+use crate::note::{Checkpoint, VerifierKey};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const FORMAT: &str = "custody-bundle/1";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bundle {
+    pub format: String,
+    pub scope: Scope,
+    pub log_key: String,
+    pub checkpoint: String,
+    pub entries: Vec<BundleEntry>,
+    #[serde(default)]
+    pub items: Vec<BundleItem>,
+    /// Proofs that the tree of the checkpoint extends older trees.
+    #[serde(default)]
+    pub consistency: Vec<Consistency>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum Scope {
+    /// Chosen items. Each history must end with the entry of this export.
+    Export { export_id: String },
+    /// Every entry of the log.
+    Log,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BundleEntry {
+    pub index: u64,
+    pub data: String,
+    #[serde(default)]
+    pub proof: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BundleItem {
+    pub item: String,
+    /// `content/<item>`, or absent when the file is not part of the bundle.
+    pub path: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Consistency {
+    pub old_size: u64,
+    pub proof: Vec<String>,
+}
+
+pub fn encode_proof(proof: &[Hash]) -> Vec<String> {
+    proof.iter().map(|h| B64.encode(h)).collect()
+}
+
+fn decode_proof(proof: &[String]) -> Option<Vec<Hash>> {
+    proof
+        .iter()
+        .map(|p| B64.decode(p).ok()?.try_into().ok())
+        .collect()
+}
+
+pub fn valid_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Pass,
+    /// Nothing is wrong, but something was not checked.
+    Note,
+    Fail,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Finding {
+    pub status: Status,
+    /// Stable name of the check, shared with the JavaScript verifier.
+    pub check: &'static str,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Report {
+    pub findings: Vec<Finding>,
+    pub size: u64,
+    pub root: String,
+}
+
+impl Report {
+    pub fn ok(&self) -> bool {
+        self.findings.iter().all(|f| f.status != Status::Fail)
+    }
+
+    pub fn failed(&self) -> BTreeSet<&'static str> {
+        self.findings
+            .iter()
+            .filter(|f| f.status == Status::Fail)
+            .map(|f| f.check)
+            .collect()
+    }
+
+    fn add(&mut self, status: Status, check: &'static str, detail: impl Into<String>) {
+        self.findings.push(Finding {
+            status,
+            check,
+            detail: detail.into(),
+        });
+    }
+
+    fn check(
+        &mut self,
+        ok: bool,
+        check: &'static str,
+        pass: impl Into<String>,
+        fail: impl Into<String>,
+    ) {
+        if ok {
+            self.add(Status::Pass, check, pass);
+        } else {
+            self.add(Status::Fail, check, fail);
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Options<'a> {
+    /// Verifier key obtained independently of the bundle.
+    pub pinned_key: Option<&'a str>,
+    /// A checkpoint the reader saw earlier or received from someone else.
+    pub seen_checkpoint: Option<&'a str>,
+}
+
+/// `contents` holds the digest of every file found in the bundle, by item, computed with the
+/// chunk size that [`chunk_sizes`] returns for it.
+pub fn verify(
+    bundle: &Bundle,
+    contents: &BTreeMap<String, ContentDigest>,
+    options: &Options,
+) -> Report {
+    let mut report = Report::default();
+    if bundle.format != FORMAT {
+        report.add(
+            Status::Fail,
+            "format",
+            format!("unknown format {:?}", bundle.format),
+        );
+        return report;
+    }
+    let key = match VerifierKey::parse(options.pinned_key.unwrap_or(&bundle.log_key)) {
+        Ok(k) => k,
+        Err(e) => {
+            report.add(Status::Fail, "checkpoint.signature", e.to_string());
+            return report;
+        }
+    };
+    if options.pinned_key.is_none() {
+        report.add(Status::Note, "key.pinned", "key taken from the bundle: this shows that the bundle agrees with itself, not who signed it");
+    }
+    let checkpoint = match Checkpoint::open(&bundle.checkpoint, &key) {
+        Ok(c) => c,
+        Err(e) => {
+            report.add(Status::Fail, "checkpoint.signature", e.to_string());
+            return report;
+        }
+    };
+    report.add(
+        Status::Pass,
+        "checkpoint.signature",
+        format!("signed by {}, {} entries", key.name(), checkpoint.size),
+    );
+    report.size = checkpoint.size;
+    report.root = B64.encode(checkpoint.root);
+
+    let histories = check_entries(bundle, &checkpoint, &mut report);
+    check_seen(bundle, &key, &checkpoint, options, &mut report);
+    check_histories(&histories, &mut report);
+    check_scope(bundle, &checkpoint, &histories, &mut report);
+    check_contents(bundle, &histories, contents, &mut report);
+    report
+}
+
+type Histories = BTreeMap<String, Vec<(Entry, Hash)>>;
+
+fn check_entries(bundle: &Bundle, checkpoint: &Checkpoint, report: &mut Report) -> Histories {
+    let mut histories = Histories::new();
+    let mut previous = None;
+    let mut bad = 0;
+    for e in &bundle.entries {
+        if previous.is_some_and(|p| e.index <= p) {
+            report.add(
+                Status::Fail,
+                "entry.order",
+                format!("entry {} is repeated or out of order", e.index),
+            );
+            bad += 1;
+            continue;
+        }
+        previous = Some(e.index);
+        let leaf = leaf_hash(e.data.as_bytes());
+        if bundle.scope != Scope::Log {
+            let included = decode_proof(&e.proof).is_some_and(|p| {
+                verify_inclusion(&leaf, e.index, checkpoint.size, &p, &checkpoint.root)
+            });
+            if !included {
+                report.add(
+                    Status::Fail,
+                    "entry.inclusion",
+                    format!("entry {} is not the one in the signed tree", e.index),
+                );
+                bad += 1;
+            }
+        }
+        match Entry::decode(&e.data) {
+            Some(entry) if entry.seq == e.index => histories
+                .entry(entry.subject())
+                .or_default()
+                .push((entry, leaf)),
+            Some(entry) => {
+                report.add(
+                    Status::Fail,
+                    "entry.index",
+                    format!("entry {} says it is number {}", e.index, entry.seq),
+                );
+                bad += 1;
+            }
+            None => {
+                report.add(
+                    Status::Fail,
+                    "entry.encoding",
+                    format!("entry {} is not a well-formed entry", e.index),
+                );
+                bad += 1;
+            }
+        }
+    }
+    if bad == 0 && bundle.scope != Scope::Log {
+        report.add(
+            Status::Pass,
+            "entry.inclusion",
+            format!(
+                "{} entries proven to be in the signed tree",
+                bundle.entries.len()
+            ),
+        );
+    }
+    histories
+}
+
+fn check_seen(
+    bundle: &Bundle,
+    key: &VerifierKey,
+    now: &Checkpoint,
+    options: &Options,
+    report: &mut Report,
+) {
+    let Some(note) = options.seen_checkpoint else {
+        return;
+    };
+    let seen = match Checkpoint::open(note, key) {
+        Ok(c) => c,
+        Err(e) => {
+            return report.add(
+                Status::Fail,
+                "seen.signature",
+                format!("the earlier checkpoint: {e}"),
+            )
+        }
+    };
+    if seen.size > now.size {
+        return report.add(
+            Status::Fail,
+            "seen.truncated",
+            format!("you have seen {} entries, the bundle shows {}: entries were cut off or the bundle is old", seen.size, now.size),
+        );
+    }
+    if seen.size == now.size {
+        return report.check(
+            seen.root == now.root,
+            "seen.consistent",
+            "same tree as the earlier checkpoint",
+            "two different trees of the same size carry this key: the log was forked",
+        );
+    }
+    // A full log can be recomputed; an export needs a proof from the service.
+    let proof = if bundle.scope == Scope::Log {
+        let tree =
+            Tree::from_leaf_hashes(bundle.entries.iter().map(|e| leaf_hash(e.data.as_bytes())));
+        (tree.len() == now.size).then(|| {
+            tree.consistency_proof(seen.size, now.size)
+                .unwrap_or_default()
+        })
+    } else {
+        bundle
+            .consistency
+            .iter()
+            .find(|c| c.old_size == seen.size)
+            .and_then(|c| decode_proof(&c.proof))
+    };
+    match proof {
+        None if seen.size > 0 => report.add(
+            Status::Fail,
+            "seen.consistent",
+            format!(
+                "no proof that this tree extends the {} entries you saw",
+                seen.size
+            ),
+        ),
+        proof => report.check(
+            verify_consistency(
+                seen.size,
+                now.size,
+                &proof.unwrap_or_default(),
+                &seen.root,
+                &now.root,
+            ),
+            "seen.consistent",
+            format!("extends the earlier checkpoint of {} entries", seen.size),
+            "this tree does not extend the earlier checkpoint: the past was rewritten",
+        ),
+    }
+}
+
+fn check_histories(histories: &Histories, report: &mut Report) {
+    let mut broken = false;
+    for (subject, entries) in histories {
+        let mut prev: Option<String> = None;
+        for (n, (entry, leaf)) in entries.iter().enumerate() {
+            if entry.n != n as u64 || entry.prev != prev {
+                report.add(
+                    Status::Fail,
+                    "history.chain",
+                    format!("history of {subject} has a gap before entry {}", entry.seq),
+                );
+                broken = true;
+                break;
+            }
+            prev = Some(hex::encode(leaf));
+        }
+        let deleted = entries
+            .iter()
+            .position(|(e, _)| matches!(e.event, Event::Deleted { .. }));
+        if let Some(at) = deleted {
+            let used_after = entries[at + 1..]
+                .iter()
+                .any(|(e, _)| matches!(e.event, Event::Received { .. } | Event::Derived { .. }));
+            if used_after {
+                report.add(
+                    Status::Fail,
+                    "history.deleted",
+                    format!("{subject} was filled again after it was deleted"),
+                );
+                broken = true;
+            }
+        }
+    }
+    if !broken && !histories.is_empty() {
+        report.add(
+            Status::Pass,
+            "history.chain",
+            format!("{} histories without a gap", histories.len()),
+        );
+    }
+}
+
+fn check_scope(
+    bundle: &Bundle,
+    checkpoint: &Checkpoint,
+    histories: &Histories,
+    report: &mut Report,
+) {
+    match &bundle.scope {
+        Scope::Log => {
+            let tree =
+                Tree::from_leaf_hashes(bundle.entries.iter().map(|e| leaf_hash(e.data.as_bytes())));
+            report.check(
+                tree.len() == checkpoint.size && tree.root() == checkpoint.root,
+                "log.root",
+                format!("all {} entries reproduce the signed root", tree.len()),
+                format!(
+                    "{} entries do not reproduce the signed root of {}",
+                    tree.len(),
+                    checkpoint.size
+                ),
+            );
+        }
+        Scope::Export { export_id } => {
+            let mut all = !bundle.items.is_empty();
+            for item in &bundle.items {
+                let last = histories.get(&item.item).and_then(|h| h.last());
+                let ends = matches!(last, Some((Entry { event: Event::Exported { export_id: id, .. }, .. }, _)) if id == export_id);
+                if !ends {
+                    all = false;
+                    report.add(
+                        Status::Fail,
+                        "export.complete",
+                        format!("history of {} does not end with this export", item.item),
+                    );
+                }
+            }
+            if all {
+                report.add(
+                    Status::Pass,
+                    "export.complete",
+                    "every history runs up to this export",
+                );
+            } else if bundle.items.is_empty() {
+                report.add(Status::Fail, "export.complete", "an export without items");
+            }
+        }
+    }
+}
+
+fn file_record(history: &[(Entry, Hash)]) -> Option<&FileRecord> {
+    history.iter().find_map(|(e, _)| match &e.event {
+        Event::Received { file } | Event::Derived { file, .. } => Some(file),
+        _ => None,
+    })
+}
+
+/// The chunk size to use for each file of the bundle.
+pub fn chunk_sizes(bundle: &Bundle) -> BTreeMap<String, u32> {
+    let mut sizes = BTreeMap::new();
+    for e in &bundle.entries {
+        if let Some(Entry {
+            item: Some(item),
+            event: Event::Received { file } | Event::Derived { file, .. },
+            ..
+        }) = Entry::decode(&e.data)
+        {
+            sizes.entry(item).or_insert(file.chunk_size);
+        }
+    }
+    sizes
+}
+
+fn check_contents(
+    bundle: &Bundle,
+    histories: &Histories,
+    contents: &BTreeMap<String, ContentDigest>,
+    report: &mut Report,
+) {
+    for name in contents.keys() {
+        if !bundle
+            .items
+            .iter()
+            .any(|i| &i.item == name && i.path.is_some())
+        {
+            report.add(
+                Status::Fail,
+                "content.unlisted",
+                format!("file {name} is in the bundle but no entry accounts for it"),
+            );
+        }
+    }
+    for item in &bundle.items {
+        let id = &item.item;
+        if !valid_id(id)
+            || item
+                .path
+                .as_ref()
+                .is_some_and(|p| *p != format!("content/{id}"))
+        {
+            report.add(
+                Status::Fail,
+                "content.path",
+                format!("item {id:?} has an unsafe name or path"),
+            );
+            continue;
+        }
+        let Some(history) = histories.get(id) else {
+            report.add(
+                Status::Fail,
+                "content.record",
+                format!("no history for {id}"),
+            );
+            continue;
+        };
+        let Some(file) = file_record(history) else {
+            report.add(
+                Status::Fail,
+                "content.record",
+                format!("no entry records the file of {id}"),
+            );
+            continue;
+        };
+        check_source(id, history, histories, report);
+        let deleted = history
+            .iter()
+            .any(|(e, _)| matches!(e.event, Event::Deleted { .. }));
+        match (deleted, item.path.is_some(), contents.get(id)) {
+            (true, false, None) => report.add(
+                Status::Note,
+                "content.deleted",
+                format!("{id} was deleted: its history stays, its content is gone"),
+            ),
+            (true, _, _) => report.add(
+                Status::Fail,
+                "content.deleted",
+                format!("{id} is recorded as deleted but the bundle holds a file"),
+            ),
+            (false, false, None) => report.add(
+                Status::Note,
+                "content.match",
+                format!("{id}: file not part of the bundle, not checked"),
+            ),
+            (false, _, None) => report.add(
+                Status::Fail,
+                "content.match",
+                format!("{id}: the file is missing"),
+            ),
+            (false, _, Some(d)) => report.check(
+                d.size == file.size
+                    && d.chunk_size == file.chunk_size
+                    && hex::encode(d.root) == file.root,
+                "content.match",
+                format!("{id}: {} bytes, as recorded", d.size),
+                format!(
+                    "{id}: the file is not the recorded one ({} bytes, recorded {})",
+                    d.size, file.size
+                ),
+            ),
+        }
+    }
+}
+
+fn check_source(id: &str, history: &[(Entry, Hash)], histories: &Histories, report: &mut Report) {
+    let Some((source_item, source_root)) = history.iter().find_map(|(e, _)| match &e.event {
+        Event::Derived {
+            source_item,
+            source_root,
+            ..
+        } => Some((source_item, source_root)),
+        _ => None,
+    }) else {
+        return;
+    };
+    match histories.get(source_item).and_then(|h| file_record(h)) {
+        Some(source) => report.check(
+            &source.root == source_root,
+            "derived.source",
+            format!("{id} was made from {source_item}"),
+            format!("{id} names a source file that {source_item} never held"),
+        ),
+        None => report.add(
+            Status::Note,
+            "derived.source",
+            format!("{id} was made from {source_item}, which is not part of the bundle"),
+        ),
+    }
+}

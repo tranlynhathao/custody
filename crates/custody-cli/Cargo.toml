@@ -1,0 +1,18 @@
+[package]
+name = "custody-cli"
+description = "Offline verifier of custody bundles"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "custody"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+custody-core.workspace = true
+serde_json.workspace = true
+
