@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Rebuilds demo/sample and demo/sample-log by running the whole workflow on a fresh service
+# that uses the local test issuer. CUSTODY_DATA is that service's data directory.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+url=${CUSTODY_URL:-http://127.0.0.1:8080}
+data=${CUSTODY_DATA:?set CUSTODY_DATA to the data directory of the running service}
+server=${CUSTODY_SERVER:-cargo run -q -p custody-server --}
+work=$(mktemp -d "${TMPDIR:-/tmp}/custody.XXXXXX")
+footage=demo/footage/madrid-retiro.mp4
+
+token() { $server dev-token --data "$data" --user "$1" ${2:+--role "$2"}; }
+sam=$(token sam supervisor) olga=$(token olga) auditor=$(token audrey auditor)
+as() { local t=$1; shift; curl -sSf -H "Authorization: Bearer $t" "$@"; }
+json() { local t=$1; shift; as "$t" -H 'Content-Type: application/json' "$@"; }
+b64() { printf %s "$1" | base64; }
+
+wait_for() { # item, kind
+  for _ in $(seq 600); do
+    state=$(as "$olga" "$url/api/items/$1/jobs" | jq -r "map(select(.kind == \"$2\")) | last | .status")
+    case $state in done) return 0 ;; failed) echo "$2 failed" >&2; return 1 ;; esac
+    sleep 1
+  done
+  return 1
+}
+
+json "$sam" -d '{"id":"2026-0412","kind":"incident","title":"Disturbance by the boating lake"}' "$url/api/cases"
+json "$sam" -X PUT -d '{"role":"contributor"}' "$url/api/cases/2026-0412/members/olga"
+location=$(as "$olga" -D - -o /dev/null -X POST -H 'Tus-Resumable: 1.0.0' \
+  -H "Upload-Length: $(wc -c <"$footage" | tr -d ' ')" \
+  -H "Upload-Metadata: case $(b64 2026-0412),filename $(b64 'unit-7 retiro.mp4'),filetype $(b64 video/mp4)" \
+  "$url/uploads" | tr -d '\r' | awk 'tolower($1) == "location:" {print $2}')
+as "$olga" -X PATCH -H 'Tus-Resumable: 1.0.0' -H 'Upload-Offset: 0' -H 'Content-Type: application/offset+octet-stream' \
+  --data-binary "@$footage" "$url$location"
+item=${location##*/}
+wait_for "$item" preview
+json "$olga" -X POST "$url/api/items/$item/detect" >/dev/null
+wait_for "$item" detect
+as "$olga" "$url/api/items/$item/regions" | jq -c .found >"$work/areas.json"
+json "$olga" -X PUT --data-binary "@$work/areas.json" "$url/api/items/$item/regions"
+json "$olga" -X POST "$url/api/items/$item/redactions" >/dev/null
+wait_for "$item" render
+copy=$(as "$olga" "$url/api/items/$item/jobs" | jq -r 'map(select(.kind == "render")) | last | .result_item')
+
+mkdir -p demo/sample/content demo/sample-log
+as "$sam" "$url/api/log/checkpoint" >demo/sample/earlier.checkpoint
+size=$(sed -n 2p demo/sample/earlier.checkpoint)
+id=$(json "$sam" -d "{\"items\":[\"$item\",\"$copy\"],\"recipient\":\"District court, registry\",\"since\":[$size]}" \
+  "$url/api/cases/2026-0412/exports" | jq -r .export_id)
+as "$sam" "$url/api/exports/$id/bundle.tar" | tar -x -C "$work"
+rm -f demo/sample/content/*
+cp "$work/bundle.json" demo/sample/
+cp "$work"/content/* demo/sample/content/
+cp "$data/log.pub" demo/sample/log.pub
+as "$auditor" "$url/api/log/bundle" >demo/sample-log/bundle.json
+echo "original $item, hidden copy $copy, $(jq '[.tracks[]] | length' "$work/areas.json") areas"

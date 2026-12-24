@@ -1,0 +1,80 @@
+// The two verifiers must agree: on the sample bundles and on every altered copy of them,
+// the Rust binary and verify.js fail the same checks. Usage: node demo/test.mjs path/to/custody
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { cpSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { decodeEntry, verify } from "./verify.js";
+
+const binary = process.argv[2] ?? "target/debug/custody";
+const here = new URL(".", import.meta.url).pathname;
+const read = (p) => readFileSync(join(here, p), "utf8");
+const key = read("sample/log.pub").trim();
+const earlier = read("sample/earlier.checkpoint");
+
+const load = (folder) => {
+  const dir = join(here, folder, "content");
+  const names = existsSync(dir) ? readdirSync(dir) : [];
+  return {
+    bundle: JSON.parse(read(`${folder}/bundle.json`)),
+    files: new Map(names.map((n) => [n, Uint8Array.from(readFileSync(join(dir, n)))])),
+  };
+};
+
+const lineOf = (b, type) => b.entries.findIndex((e) => decodeEntry(e.data)?.event.type === type);
+const edit = (b, type, from, to) => {
+  const line = b.entries[lineOf(b, type)];
+  line.data = line.data.replace(from, to);
+};
+
+const cases = {
+  untouched: () => {},
+  "one byte of a file": (s) => s.files.size && (s.files.values().next().value[1000] ^= 1),
+  "a file removed": (s) => s.files.delete(s.files.keys().next().value),
+  "an extra file": (s) => s.files.set("extra", Uint8Array.of(1)),
+  "an edited actor": (s) => edit(s.bundle, "viewed", /"actor":"[^"]+"/, '"actor":"mallory"'),
+  "an added field": (s) => edit(s.bundle, "viewed", /}$/, ',"note":1}'),
+  "a removed entry": (s) => s.bundle.entries.splice(lineOf(s.bundle, "viewed"), 1),
+  "a dropped last entry": (s) => s.bundle.entries.pop(),
+  "swapped entries": (s) => s.bundle.entries.reverse(),
+  "a wrong signature": (s) => (s.bundle.checkpoint = s.bundle.checkpoint.replace(/.{8}=*\n$/, "AAAAAA==\n")),
+  "a different export id": (s) => s.bundle.scope.kind === "export" && (s.bundle.scope.export_id = "other"),
+  "an unsafe path": (s) => s.bundle.items?.[0] && (s.bundle.items[0].path = "content/../x"),
+  "an earlier checkpoint": (s) => (s.seen = earlier),
+  "an earlier checkpoint, proof removed": (s) => {
+    s.seen = earlier;
+    s.bundle.consistency = [];
+  },
+};
+
+let compared = 0;
+for (const folder of ["sample", "sample-log"]) {
+  for (const [name, alter] of Object.entries(cases)) {
+    const state = load(folder);
+    alter(state);
+    const dir = mkdtempSync(join(tmpdir(), "custody-"));
+    cpSync(join(here, folder), dir, { recursive: true });
+    execFileSync("find", [dir, "-path", "*/content/*", "-delete"]);
+    writeFileSync(join(dir, "bundle.json"), JSON.stringify(state.bundle));
+    if (state.files.size) execFileSync("mkdir", ["-p", join(dir, "content")]);
+    for (const [file, data] of state.files) writeFileSync(join(dir, "content", file), data);
+    const args = ["verify", dir, "--json", "--key", key];
+    if (state.seen) {
+      writeFileSync(join(dir, "seen"), state.seen);
+      args.push("--seen", join(dir, "seen"));
+    }
+    const run = spawnSync(binary, args, { encoding: "utf8" });
+    assert.ok(run.status === 0 || run.status === 1, `${folder}, ${name}: ${run.stderr}`);
+    const failed = (findings) => [...new Set(findings.filter((f) => f.status === "fail").map((f) => f.check))].sort();
+    const rust = failed(JSON.parse(run.stdout).findings);
+    const js = failed((await verify(state.bundle, state.files, { pinnedKey: key, seen: state.seen })).findings);
+    assert.deepEqual(js, rust, `${folder}, ${name}`);
+    if (name === "untouched") assert.deepEqual(rust, [], `${folder} must verify`);
+    else if (name !== "a different export id" && name !== "an unsafe path" && !name.startsWith("an earlier")) {
+      assert.ok(rust.length || (folder === "sample-log" && name.includes("file")), `${folder}, ${name}: nothing failed`);
+    }
+    compared++;
+  }
+}
+console.log(`${compared} bundles: both verifiers agree`);

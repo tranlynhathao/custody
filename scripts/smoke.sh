@@ -3,7 +3,7 @@
 set -euo pipefail
 
 url=${CUSTODY_URL:-http://127.0.0.1:8080}
-work=$(mktemp -d)
+work=$(mktemp -d "${TMPDIR:-/tmp}/custody.XXXXXX")
 head -c 3500000 /dev/urandom >"$work/footage.mp4"
 
 token() { docker compose exec -T custody custody-server dev-token --user "$1" --role "$2"; }

@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>custody — change one byte, see what breaks</title>
+<link rel="stylesheet" href="demo.css">
+<script type="module" src="demo.js"></script>
+</head>
+<body>
+<header><strong>custody</strong><span>change the evidence, see which check breaks</span></header>
+<main>
+  <p>This is a real exported bundle: a video, its copy with faces hidden, and every action on them, signed by the log. It is checked in your browser by a second implementation of <code>custody verify</code>. Nothing is sent anywhere.</p>
+  <p class="muted">The copy was rendered from the face detector's areas with no corrections, on purpose: around second 6 it misses a face seen from the side. That is why the application has a person review the areas first. Footage: <a href="footage/SOURCE.md">CC0, Nicolas Vigier</a>.</p>
+  <section class="card">
+    <h2>1. Tamper</h2>
+    <div id="attacks" class="attacks"></div>
+    <p id="done" class="muted" aria-live="polite"></p>
+  </section>
+  <section class="card">
+    <h2>2. Verdict</h2>
+    <p id="verdict" class="verdict" role="status">Checking…</p>
+    <ul id="findings"></ul>
+  </section>
+  <section class="card">
+    <h2>3. The bundle</h2>
+    <div id="videos" class="videos"></div>
+    <p class="muted">Edit any line and leave the field: the check runs again.</p>
+    <ol id="entries" start="0"></ol>
+  </section>
+</main>
+</body>
+</html>
