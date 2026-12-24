@@ -118,11 +118,16 @@ async fn the_operator_cuts_the_end_of_the_log() {
     operator(&s, "DELETE FROM log WHERE seq = (SELECT max(seq) FROM log)").await;
     // The service compares with the checkpoint it keeps outside the database.
     assert!(restart(&s).await.is_err());
-    // Not found by the service if the operator removes that file too ...
+    // Removing that file as well is refused too, unless someone starts the service on purpose without it.
     std::fs::remove_file(&s.anchor).unwrap();
-    let app = App::new(config(&s.database_url, s.store.clone(), s.anchor.clone()))
-        .await
-        .unwrap();
+    assert!(restart(&s).await.is_err());
+    let settings = config(&s.database_url, s.store.clone(), s.anchor.clone());
+    let app = App::new(custody_server::Config {
+        accept_missing_checkpoint: true,
+        ..settings
+    })
+    .await
+    .unwrap();
     let cut = Service {
         router: custody_server::router(app.clone()),
         app,

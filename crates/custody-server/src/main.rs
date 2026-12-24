@@ -57,6 +57,9 @@ struct Serve {
     audience: String,
     #[arg(long, env = "CUSTODY_RETENTION")]
     retention: Option<String>,
+    /// Start once although the saved checkpoint is gone (a restored database, a lost disk).
+    #[arg(long)]
+    accept_missing_checkpoint: bool,
     #[arg(long, env = "CUSTODY_MAX_UPLOAD", default_value_t = 20 << 30)]
     max_upload: u64,
 }
@@ -122,6 +125,7 @@ async fn serve(args: Serve) -> Result<()> {
         auth,
         signer,
         anchor: Some(args.data.join("checkpoint")),
+        accept_missing_checkpoint: args.accept_missing_checkpoint,
         retention,
         max_upload: args.max_upload,
     })

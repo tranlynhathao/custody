@@ -85,9 +85,15 @@ async fn an_upload_continues_after_the_line_breaks_and_verifies_after_export() {
         .collect();
     assert_eq!(
         events,
-        ["received", "viewed", "viewed", "exported", "viewed", "viewed"]
-            .get(..events.len())
-            .unwrap()
+        [
+            "received",
+            "retention_set",
+            "viewed",
+            "viewed",
+            "exported",
+            "viewed",
+            "viewed"
+        ]
     );
 
     let log = s.full_log().await;

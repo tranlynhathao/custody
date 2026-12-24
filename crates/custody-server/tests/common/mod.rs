@@ -48,6 +48,7 @@ pub fn config(database_url: &str, store: Arc<InMemory>, anchor: PathBuf) -> Conf
         auth: Auth::with_keys(DevIssuer::ISSUER, DevIssuer::AUDIENCE, ISSUER.jwks()),
         signer: signer(),
         anchor: Some(anchor),
+        accept_missing_checkpoint: false,
         retention: Retention::default(),
         max_upload: 64 << 20,
     }

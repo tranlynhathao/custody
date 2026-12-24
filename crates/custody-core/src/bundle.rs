@@ -188,6 +188,7 @@ pub fn verify(
     let histories = check_entries(bundle, &checkpoint, &mut report);
     check_seen(bundle, &key, &checkpoint, options, &mut report);
     check_histories(&histories, &mut report);
+    check_keeping(bundle, &histories, &mut report);
     check_scope(bundle, &checkpoint, &histories, &mut report);
     check_contents(bundle, &histories, contents, &mut report);
     report
@@ -372,6 +373,66 @@ fn check_histories(histories: &Histories, report: &mut Report) {
             Status::Pass,
             "history.chain",
             format!("{} histories without a gap", histories.len()),
+        );
+    }
+}
+
+/// No deletion under a hold or before the recorded retention ran out. Holds on a whole case
+/// are entries of the case, so only a whole log shows them.
+fn check_keeping(bundle: &Bundle, histories: &Histories, report: &mut Report) {
+    fn held_at<'a>(entries: impl Iterator<Item = &'a (Entry, Hash)>, seq: u64) -> bool {
+        entries
+            .take_while(|(e, _)| e.seq < seq)
+            .fold(false, |held, (e, _)| match e.event {
+                Event::HoldSet { .. } => true,
+                Event::HoldReleased { .. } => false,
+                _ => held,
+            })
+    }
+    let mut deletions = 0;
+    let mut bad = false;
+    for (subject, history) in histories {
+        let Some((deletion, _)) = history
+            .iter()
+            .find(|(e, _)| matches!(e.event, Event::Deleted { .. }))
+        else {
+            continue;
+        };
+        deletions += 1;
+        let case_held = bundle.scope == Scope::Log
+            && histories
+                .get(&format!("case:{}", deletion.case))
+                .is_some_and(|c| held_at(c.iter(), deletion.seq));
+        if case_held || held_at(history.iter(), deletion.seq) {
+            report.add(
+                Status::Fail,
+                "history.hold",
+                format!("{subject} was deleted while on legal hold"),
+            );
+            bad = true;
+        }
+        let until = history
+            .iter()
+            .take_while(|(e, _)| e.seq < deletion.seq)
+            .fold(None, |until, (e, _)| match &e.event {
+                Event::RetentionSet { until, .. } => Some(until.as_deref()),
+                _ => until,
+            });
+        // Both are RFC 3339 in UTC with whole seconds, which sort as text.
+        if until.is_some_and(|u| u.is_none_or(|u| u > deletion.time.as_str())) {
+            report.add(
+                Status::Fail,
+                "history.retention",
+                format!("{subject} was deleted before its retention ran out"),
+            );
+            bad = true;
+        }
+    }
+    if deletions > 0 && !bad {
+        report.add(
+            Status::Pass,
+            "history.retention",
+            format!("{deletions} deletions, none under hold or before its time"),
         );
     }
 }

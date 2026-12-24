@@ -71,21 +71,42 @@ async fn load(db: &Client) -> anyhow::Result<State> {
 }
 
 impl Ledger {
+    /// Refuses a log that does not extend the saved checkpoint, and a log with entries whose
+    /// saved checkpoint is gone, unless the operator accepts that with `accept_missing`.
     pub async fn open(
         db: &Client,
         signer: NoteSigner,
         anchor: Option<PathBuf>,
+        accept_missing: bool,
     ) -> anyhow::Result<Self> {
         let state = load(db).await?;
-        if let Some(path) = anchor.as_ref().filter(|p| p.exists()) {
-            let seen = Checkpoint::open(&std::fs::read_to_string(path)?, &signer.verifier())
-                .context("the saved checkpoint")?;
-            if state.tree.root_at(seen.size) != Some(seen.root) {
-                bail!(
-                    "the database holds {} entries that do not extend the signed checkpoint of {}: the log was cut or rewritten",
-                    state.tree.len(),
-                    seen.size
-                );
+        if let Some(path) = &anchor {
+            match std::fs::read_to_string(path) {
+                Ok(note) => {
+                    let seen = Checkpoint::open(&note, &signer.verifier())
+                        .context("the saved checkpoint")?;
+                    if state.tree.root_at(seen.size) != Some(seen.root) {
+                        bail!(
+                            "the database holds {} entries that do not extend the signed checkpoint of {}: the log was cut or rewritten",
+                            state.tree.len(),
+                            seen.size
+                        );
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if !state.tree.is_empty() && !accept_missing {
+                        bail!(
+                            "the log has {} entries but {} is gone, so a cut log would pass unnoticed; restore it or start once with --accept-missing-checkpoint",
+                            state.tree.len(),
+                            path.display()
+                        );
+                    }
+                    std::fs::write(
+                        path,
+                        signer.checkpoint(state.tree.len(), &state.tree.root()),
+                    )?;
+                }
+                Err(e) => return Err(e).context("read the saved checkpoint"),
             }
         }
         Ok(Self {

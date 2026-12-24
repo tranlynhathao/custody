@@ -4,6 +4,7 @@ pub mod api;
 pub mod auth;
 pub mod error;
 pub mod export;
+pub mod keeping;
 pub mod ledger;
 pub mod policy;
 pub mod retention;
@@ -37,6 +38,8 @@ pub struct Config {
     pub signer: NoteSigner,
     /// Where the last checkpoint is kept, apart from the database.
     pub anchor: Option<PathBuf>,
+    /// Start although the log has entries and the saved checkpoint is gone.
+    pub accept_missing_checkpoint: bool,
     pub retention: Retention,
     pub max_upload: u64,
 }
@@ -82,9 +85,15 @@ impl App {
             .batch_execute(include_str!("schema.sql"))
             .await
             .context("create the schema")?;
-        let ledger = Ledger::open(&client, config.signer, config.anchor).await?;
+        let ledger = Ledger::open(
+            &client,
+            config.signer,
+            config.anchor,
+            config.accept_missing_checkpoint,
+        )
+        .await?;
         drop(client);
-        Ok(Arc::new(App {
+        let app = Arc::new(App {
             db,
             chunks: Chunks(config.store),
             auth: config.auth,
@@ -92,7 +101,12 @@ impl App {
             retention: config.retention,
             max_upload: config.max_upload,
             uploading: Mutex::default(),
-        }))
+        });
+        app.purge_unfinished()
+            .await
+            .map_err(anyhow::Error::new)
+            .context("finish deletions")?;
+        Ok(app)
     }
 
     pub fn lock_upload(&self, id: &str) -> Result<UploadLock<'_>> {
@@ -257,7 +271,17 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route("/api/cases/{id}/exports", post(export::create))
         .route("/api/exports/{id}/bundle.tar", get(export::download))
-        .route("/api/items/{id}", get(api::item))
+        .route(
+            "/api/cases/{id}/hold",
+            put(keeping::hold_case).delete(keeping::release_case),
+        )
+        .route("/api/items/{id}", get(api::item).delete(keeping::delete))
+        .route(
+            "/api/items/{id}/hold",
+            put(keeping::hold_item).delete(keeping::release_item),
+        )
+        .route("/api/items/{id}/retention", put(keeping::set_retention))
+        .route("/api/retention/due", get(keeping::due))
         .route("/api/items/{id}/content", get(api::content))
         .route("/api/log/checkpoint", get(export::checkpoint))
         .route("/api/log/consistency", get(export::consistency))

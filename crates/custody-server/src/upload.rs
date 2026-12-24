@@ -296,24 +296,34 @@ impl App {
             chunk_size: CHUNK_SIZE,
             root: hex::encode(root_of(&hashes)),
         };
+        let kind: String = tx
+            .query_one("SELECT kind FROM cases WHERE id = $1", &[&case])
+            .await?
+            .get(0);
+        let created = now();
+        // A kind that has left the schedule keeps its files.
+        let retain_until = crate::keeping::until(&created, self.retention.days(&kind).flatten());
         tx.execute(
-            "INSERT INTO items (id, case_id, name, media_type, size, chunk_size, root, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-            &[&id, &case, &file.name, &file.media_type, &(size as i64), &(CHUNK_SIZE as i32), &file.root, &now()],
+            "INSERT INTO items (id, case_id, name, media_type, size, chunk_size, root, created_at, retain_until) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            &[&id, &case, &file.name, &file.media_type, &(size as i64), &(CHUNK_SIZE as i32), &file.root, &created, &retain_until],
         )
         .await?;
         tx.execute("UPDATE uploads SET done = TRUE WHERE id = $1", &[&id])
             .await?;
-        log.record(
-            &tx,
-            Draft {
-                actor,
-                case,
+        let retention = Event::RetentionSet {
+            policy: kind,
+            until: retain_until,
+        };
+        for event in [Event::Received { file }, retention] {
+            let draft = Draft {
+                actor: actor.clone(),
+                case: case.clone(),
                 item: Some(id.into()),
-                event: Event::Received { file },
-            },
-        )
-        .await?;
+                event,
+            };
+            log.record(&tx, draft).await?;
+        }
         log.commit(tx).await
     }
 }

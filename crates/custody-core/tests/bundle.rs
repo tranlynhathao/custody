@@ -174,3 +174,58 @@ fn a_whole_log_must_reproduce_the_root() {
     b.entries.pop();
     assert_eq!(failed(&b, &BTreeMap::new(), None), ["log.root"]);
 }
+
+#[test]
+fn a_deletion_under_hold_or_too_early_is_reported() {
+    let retention = |until: &str| Event::RetentionSet {
+        policy: "traffic".into(),
+        until: Some(until.into()),
+    };
+    let deleted = Event::Deleted {
+        reason: "r".into(),
+        root: "00".into(),
+    };
+    let hold = Event::HoldSet { reason: "r".into() };
+    let release = Event::HoldReleased { reason: "r".into() };
+    let cases = [
+        (
+            vec![retention("2025-01-01T00:00:00Z"), deleted.clone()],
+            vec![],
+        ),
+        (
+            vec![retention("2027-01-01T00:00:00Z"), deleted.clone()],
+            vec!["history.retention"],
+        ),
+        (
+            vec![
+                retention("2025-01-01T00:00:00Z"),
+                hold.clone(),
+                deleted.clone(),
+            ],
+            vec!["history.hold"],
+        ),
+        (
+            vec![retention("2025-01-01T00:00:00Z"), hold, release, deleted],
+            vec![],
+        ),
+    ];
+    for (more, expected) in cases {
+        let mut all = events()[..1].to_vec();
+        all.extend(more);
+        let (lines, tree) = log(all);
+        let mut b = bundle();
+        b.scope = Scope::Log;
+        b.items.clear();
+        b.checkpoint = signer().checkpoint(tree.len(), &tree.root());
+        b.entries = lines
+            .into_iter()
+            .enumerate()
+            .map(|(i, data)| BundleEntry {
+                index: i as u64,
+                data,
+                proof: vec![],
+            })
+            .collect();
+        assert_eq!(failed(&b, &BTreeMap::new(), None), expected);
+    }
+}
