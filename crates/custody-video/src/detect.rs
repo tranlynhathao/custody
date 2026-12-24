@@ -1,0 +1,172 @@
+//! YuNet (2023, MIT licence, from the OpenCV model zoo), run with tract: no native runtime.
+
+use crate::Rect;
+use anyhow::{ensure, Result};
+use tract_onnx::prelude::*;
+
+const SIDE: usize = 640;
+const MODEL: &[u8] = include_bytes!("../model/face_detection_yunet_2023mar.onnx");
+const STRIDES: [usize; 3] = [8, 16, 32];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Face {
+    pub rect: Rect,
+    pub score: f32,
+}
+
+/// A BGR image, rows from the top.
+#[derive(Clone, Copy)]
+pub struct Image<'a> {
+    pub data: &'a [u8],
+    pub width: usize,
+    pub height: usize,
+}
+
+pub struct Detector {
+    model: TypedRunnableModel<TypedModel>,
+    pub threshold: f32,
+    /// Also look at four overlapping quarters, to find small faces; five times the work.
+    pub tiled: bool,
+}
+
+impl Detector {
+    pub fn new(threshold: f32, tiled: bool) -> Result<Self> {
+        let model = tract_onnx::onnx()
+            .model_for_read(&mut &MODEL[..])?
+            .with_input_fact(0, f32::fact([1, 3, SIDE, SIDE]).into())?
+            .into_optimized()?
+            .into_runnable()?;
+        Ok(Self {
+            model,
+            threshold,
+            tiled,
+        })
+    }
+
+    pub fn detect(&self, image: Image) -> Result<Vec<Face>> {
+        ensure!(
+            image.data.len() == image.width * image.height * 3
+                && image.width > 1
+                && image.height > 1,
+            "bad image"
+        );
+        let mut faces = self.region(image, 0, 0, image.width, image.height)?;
+        if self.tiled {
+            let (w, h) = (image.width * 3 / 5, image.height * 3 / 5);
+            for (x, y) in [
+                (0, 0),
+                (image.width - w, 0),
+                (0, image.height - h),
+                (image.width - w, image.height - h),
+            ] {
+                faces.extend(self.region(image, x, y, w, h)?);
+            }
+        }
+        Ok(suppress(faces, 0.3))
+    }
+
+    /// Scales a region into the square input of the network and maps what it finds back.
+    fn region(
+        &self,
+        image: Image,
+        left: usize,
+        top: usize,
+        width: usize,
+        height: usize,
+    ) -> Result<Vec<Face>> {
+        let scale = (SIDE as f32 / width.max(height) as f32).min(1.0);
+        let (inner_w, inner_h) = (
+            (width as f32 * scale) as usize,
+            (height as f32 * scale) as usize,
+        );
+        let mut input = vec![0f32; 3 * SIDE * SIDE];
+        for y in 0..inner_h {
+            // Bilinear sampling at pixel centres.
+            let fy = ((y as f32 + 0.5) / scale - 0.5).clamp(0.0, height as f32 - 1.0);
+            let (y0, wy) = (fy as usize, fy.fract());
+            let y1 = (y0 + 1).min(height - 1);
+            for x in 0..inner_w {
+                let fx = ((x as f32 + 0.5) / scale - 0.5).clamp(0.0, width as f32 - 1.0);
+                let (x0, wx) = (fx as usize, fx.fract());
+                let x1 = (x0 + 1).min(width - 1);
+                let at = |x: usize, y: usize, c: usize| {
+                    f32::from(image.data[((top + y) * image.width + left + x) * 3 + c])
+                };
+                for c in 0..3 {
+                    let upper = at(x0, y0, c) * (1.0 - wx) + at(x1, y0, c) * wx;
+                    let lower = at(x0, y1, c) * (1.0 - wx) + at(x1, y1, c) * wx;
+                    input[c * SIDE * SIDE + y * SIDE + x] = upper * (1.0 - wy) + lower * wy;
+                }
+            }
+        }
+        let tensor = Tensor::from_shape(&[1, 3, SIDE, SIDE], &input)?;
+        let outputs = self.model.run(tvec!(tensor.into()))?;
+        let names: Vec<String> = self
+            .model
+            .model()
+            .output_outlets()?
+            .iter()
+            .map(|o| {
+                self.model.model().outlet_label(*o).map_or_else(
+                    || self.model.model().node(o.node).name.clone(),
+                    str::to_string,
+                )
+            })
+            .collect();
+        let output = |name: &str| -> Result<&[f32]> {
+            let i = names
+                .iter()
+                .position(|n| n.starts_with(name))
+                .ok_or_else(|| anyhow::anyhow!("no output {name} in {names:?}"))?;
+            outputs[i].as_slice::<f32>()
+        };
+        let mut faces = Vec::new();
+        for stride in STRIDES {
+            let cls = output(&format!("cls_{stride}"))?;
+            let obj = output(&format!("obj_{stride}"))?;
+            let boxes = output(&format!("bbox_{stride}"))?;
+            let columns = SIDE / stride;
+            for (i, (&c, &o)) in cls.iter().zip(obj).enumerate() {
+                let score = (c.clamp(0.0, 1.0) * o.clamp(0.0, 1.0)).sqrt();
+                if score < self.threshold {
+                    continue;
+                }
+                let b = &boxes[i * 4..i * 4 + 4];
+                let s = stride as f32;
+                let (cx, cy) = (
+                    ((i % columns) as f32 + b[0]) * s,
+                    ((i / columns) as f32 + b[1]) * s,
+                );
+                let (w, h) = (b[2].exp() * s, b[3].exp() * s);
+                // Back to pixels of the whole image, then to fractions of it.
+                let x0 = (left as f32 + (cx - w / 2.0) / scale) / image.width as f32;
+                let y0 = (top as f32 + (cy - h / 2.0) / scale) / image.height as f32;
+                let x1 = (left as f32 + (cx + w / 2.0) / scale) / image.width as f32;
+                let y1 = (top as f32 + (cy + h / 2.0) / scale) / image.height as f32;
+                let (x0, y0) = (x0.clamp(0.0, 1.0), y0.clamp(0.0, 1.0));
+                let rect = Rect {
+                    x: x0,
+                    y: y0,
+                    w: x1.clamp(0.0, 1.0) - x0,
+                    h: y1.clamp(0.0, 1.0) - y0,
+                };
+                if rect.is_valid() {
+                    faces.push(Face { rect, score });
+                }
+            }
+        }
+        Ok(faces)
+    }
+}
+
+/// Non-maximum suppression: of boxes that overlap, keep the surest.
+fn suppress(mut faces: Vec<Face>, overlap: f32) -> Vec<Face> {
+    faces.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let mut kept: Vec<Face> = Vec::new();
+    for face in faces {
+        if kept.iter().all(|k| k.rect.iou(&face.rect) <= overlap) {
+            kept.push(face);
+        }
+    }
+    kept
+}

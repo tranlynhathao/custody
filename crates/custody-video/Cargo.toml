@@ -1,0 +1,17 @@
+[package]
+name = "custody-video"
+description = "Untrusted video through a limited ffmpeg, face detection, tracking and pixelation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1"
+libc = "0.2"
+serde.workspace = true
+serde_json.workspace = true
+tract-onnx = "0.21"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/custody-core", "crates/custody-cli", "crates/custody-server"]
+members = ["crates/custody-core", "crates/custody-cli", "crates/custody-server", "crates/custody-video"]
 
 [workspace.package]
 version = "0.1.0"
@@ -20,3 +20,6 @@ custody-core = { path = "crates/custody-core" }
 
 [profile.dev.package."*"]
 opt-level = 2
+
+[profile.dev.package.custody-video]
+opt-level = 3
