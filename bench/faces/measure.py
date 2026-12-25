@@ -58,6 +58,8 @@ def run(data):
     ordered = sorted(truth, key=lambda k: hashlib.sha256(k.encode()).hexdigest())
     sets = {"test": ordered[:SAMPLE], "tune": ordered[SAMPLE : 2 * SAMPLE]}
     chosen = sets["test"] + sets["tune"]
+    if os.environ.get("TIMING_ONLY"):
+        chosen = chosen[:60]
     with ThreadPoolExecutor(16) as pool:
         list(pool.map(lambda k: fetch(IMAGE.format(k), images / f"{k}.jpg"), chosen))
     models = []
@@ -75,6 +77,12 @@ def run(data):
         paths = "".join(f"{images / f'{k}.jpg'}\n" for k in chosen[i::workers])
         return subprocess.run([binary, *models], input=paths, capture_output=True, text=True, check=True).stdout
 
+    # Alone on the machine, so that the times are those of one core doing nothing else.
+    alone = "".join(f"{images / f'{k}.jpg'}\n" for k in chosen[:60])
+    timing = subprocess.run([binary, *models], input=alone, capture_output=True, text=True, check=True).stdout
+    (data / "timing.jsonl").write_text(timing)
+    if os.environ.get("TIMING_ONLY"):
+        return
     with ThreadPoolExecutor(workers) as pool:
         lines = "".join(pool.map(part, range(workers))).splitlines()
     found = {Path(r["path"]).stem: r for r in map(json.loads, lines)}

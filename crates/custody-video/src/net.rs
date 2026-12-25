@@ -1,0 +1,49 @@
+//! A network with fixed weights, planned once for each input shape it is asked for. Both
+//! detectors are fully convolutional, so a picture does not have to be padded to a square: the
+//! padding costs as much to compute as picture does.
+
+use anyhow::Result;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use tract_onnx::prelude::*;
+
+pub(crate) type Plan = TypedRunnableModel<TypedModel>;
+
+pub(crate) struct Net {
+    weights: Vec<u8>,
+    plans: Mutex<HashMap<(usize, usize), Arc<Plan>>>,
+}
+
+impl Net {
+    /// Plans the given shape at once, so that a file that is not a network fails here.
+    pub fn new(weights: Vec<u8>, width: usize, height: usize) -> Result<Self> {
+        let net = Self {
+            weights,
+            plans: Mutex::default(),
+        };
+        net.plan(width, height)?;
+        Ok(net)
+    }
+
+    pub fn plan(&self, width: usize, height: usize) -> Result<Arc<Plan>> {
+        let mut plans = self.plans.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(plan) = plans.get(&(width, height)) {
+            return Ok(plan.clone());
+        }
+        // The shapes written in the file are those of the input it was exported with.
+        let plan = tract_onnx::onnx()
+            .with_ignore_output_shapes(true)
+            .model_for_read(&mut &self.weights[..])?
+            .with_input_fact(0, f32::fact([1, 3, height, width]).into())?
+            .into_optimized()?
+            .into_runnable()?;
+        let plan = Arc::new(plan);
+        plans.insert((width, height), plan.clone());
+        Ok(plan)
+    }
+}
+
+/// The input length that holds this many pixels of picture: the networks halve five times.
+pub(crate) fn whole(pixels: usize) -> usize {
+    pixels.div_ceil(32).max(1) * 32
+}

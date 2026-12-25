@@ -1,5 +1,6 @@
 //! YuNet (2023, MIT licence, from the OpenCV model zoo), run with tract: no native runtime.
 
+use crate::net::{whole, Net};
 use crate::Rect;
 use anyhow::{ensure, Result};
 use tract_onnx::prelude::*;
@@ -27,23 +28,27 @@ pub struct Image<'a> {
 }
 
 pub struct Detector {
-    model: TypedRunnableModel<TypedModel>,
+    net: Net,
     pub threshold: f32,
     /// Also look at four overlapping quarters, to find small faces; five times the work.
     pub tiled: bool,
+    /// The longer side of the input for the whole picture and each quarter, and for a closer
+    /// look.
+    pub side: usize,
+    pub closer_side: usize,
+    /// Pad the input to a square instead of only as far as the picture needs.
+    pub square: bool,
 }
 
 impl Detector {
     pub fn new(threshold: f32, tiled: bool) -> Result<Self> {
-        let model = tract_onnx::onnx()
-            .model_for_read(&mut &MODEL[..])?
-            .with_input_fact(0, f32::fact([1, 3, SIDE, SIDE]).into())?
-            .into_optimized()?
-            .into_runnable()?;
         Ok(Self {
-            model,
+            net: Net::new(MODEL.to_vec(), SIDE, SIDE)?,
             threshold,
             tiled,
+            side: SIDE,
+            closer_side: SIDE,
+            square: true,
         })
     }
 
@@ -54,19 +59,31 @@ impl Detector {
                 && image.height > 1,
             "bad image"
         );
-        let mut faces = self.region(image, 0, 0, image.width, image.height, 1.0)?;
+        let mut faces = self.full(image)?;
         if self.tiled {
-            let (w, h) = (image.width * 3 / 5, image.height * 3 / 5);
-            for (x, y) in [
-                (0, 0),
-                (image.width - w, 0),
-                (0, image.height - h),
-                (image.width - w, image.height - h),
-            ] {
-                faces.extend(self.region(image, x, y, w, h, 1.0)?);
-            }
+            faces.extend(self.quarters(image)?);
         }
         Ok(suppress(faces, 0.3))
+    }
+
+    /// What one look at the whole picture finds, before overlaps are removed.
+    pub fn full(&self, image: Image) -> Result<Vec<Face>> {
+        self.region(image, (0, 0, image.width, image.height), self.side, 1.0)
+    }
+
+    /// The same for four overlapping parts of three fifths of each side.
+    pub fn quarters(&self, image: Image) -> Result<Vec<Face>> {
+        let (w, h) = (image.width * 3 / 5, image.height * 3 / 5);
+        let mut faces = Vec::new();
+        for (x, y) in [
+            (0, 0),
+            (image.width - w, 0),
+            (0, image.height - h),
+            (image.width - w, image.height - h),
+        ] {
+            faces.extend(self.region(image, (x, y, w, h), self.side, 1.0)?);
+        }
+        Ok(faces)
     }
 
     /// Looks again at one part of the image, enlarged up to four times.
@@ -75,26 +92,31 @@ impl Detector {
         let top = ((part.y * image.height as f32) as usize).min(image.height - 2);
         let width = ((part.w * image.width as f32) as usize).clamp(2, image.width - left);
         let height = ((part.h * image.height as f32) as usize).clamp(2, image.height - top);
-        let faces = self.region(image, left, top, width, height, 4.0)?;
+        let faces = self.region(image, (left, top, width, height), self.closer_side, 4.0)?;
         Ok(suppress(faces, 0.3))
     }
 
-    /// Scales a region into the square input of the network and maps what it finds back.
+    /// Scales a region into the input of the network and maps what it finds back.
     fn region(
         &self,
         image: Image,
-        left: usize,
-        top: usize,
-        width: usize,
-        height: usize,
+        (left, top, width, height): (usize, usize, usize, usize),
+        side: usize,
         enlarge: f32,
     ) -> Result<Vec<Face>> {
-        let scale = (SIDE as f32 / width.max(height) as f32).min(enlarge);
+        let scale = (side as f32 / width.max(height) as f32).min(enlarge);
         let (inner_w, inner_h) = (
             (width as f32 * scale) as usize,
             (height as f32 * scale) as usize,
         );
-        let mut input = vec![0f32; 3 * SIDE * SIDE];
+        // A closer look keeps the square: its parts have every shape, and each shape is planned.
+        let (across, down) = if self.square || enlarge > 1.0 {
+            (side, side)
+        } else {
+            (whole(inner_w), whole(inner_h))
+        };
+        let plan = self.net.plan(across, down)?;
+        let mut input = vec![0f32; 3 * across * down];
         for y in 0..inner_h {
             // Bilinear sampling at pixel centres.
             let fy = ((y as f32 + 0.5) / scale - 0.5).clamp(0.0, height as f32 - 1.0);
@@ -110,22 +132,20 @@ impl Detector {
                 for c in 0..3 {
                     let upper = at(x0, y0, c) * (1.0 - wx) + at(x1, y0, c) * wx;
                     let lower = at(x0, y1, c) * (1.0 - wx) + at(x1, y1, c) * wx;
-                    input[c * SIDE * SIDE + y * SIDE + x] = upper * (1.0 - wy) + lower * wy;
+                    input[c * across * down + y * across + x] = upper * (1.0 - wy) + lower * wy;
                 }
             }
         }
-        let tensor = Tensor::from_shape(&[1, 3, SIDE, SIDE], &input)?;
-        let outputs = self.model.run(tvec!(tensor.into()))?;
-        let names: Vec<String> = self
-            .model
+        let tensor = Tensor::from_shape(&[1, 3, down, across], &input)?;
+        let outputs = plan.run(tvec!(tensor.into()))?;
+        let names: Vec<String> = plan
             .model()
             .output_outlets()?
             .iter()
             .map(|o| {
-                self.model.model().outlet_label(*o).map_or_else(
-                    || self.model.model().node(o.node).name.clone(),
-                    str::to_string,
-                )
+                plan.model()
+                    .outlet_label(*o)
+                    .map_or_else(|| plan.model().node(o.node).name.clone(), str::to_string)
             })
             .collect();
         let output = |name: &str| -> Result<&[f32]> {
@@ -140,7 +160,7 @@ impl Detector {
             let cls = output(&format!("cls_{stride}"))?;
             let obj = output(&format!("obj_{stride}"))?;
             let boxes = output(&format!("bbox_{stride}"))?;
-            let columns = SIDE / stride;
+            let columns = across / stride;
             for (i, (&c, &o)) in cls.iter().zip(obj).enumerate() {
                 let score = (c.clamp(0.0, 1.0) * o.clamp(0.0, 1.0)).sqrt();
                 if score < self.threshold {

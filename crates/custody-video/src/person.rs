@@ -2,6 +2,7 @@
 //! detector does not see still has a head, and [`head`] says where it is likely to be.
 
 use crate::detect::Image;
+use crate::net::{whole, Net};
 use crate::Rect;
 use anyhow::{ensure, Result};
 use tract_onnx::prelude::*;
@@ -42,8 +43,11 @@ pub struct Person {
 }
 
 pub struct PersonDetector {
-    model: TypedRunnableModel<TypedModel>,
-    side: usize,
+    net: Net,
+    /// The longer side of the input.
+    pub side: usize,
+    /// Pad the input to a square instead of only as far as the picture needs.
+    pub square: bool,
     pub threshold: f32,
 }
 
@@ -54,14 +58,10 @@ impl PersonDetector {
 
     /// `side` is the square input of the network: 416 for the nano and tiny models, 640 above.
     pub fn new(model: &[u8], side: usize, threshold: f32) -> Result<Self> {
-        let model = tract_onnx::onnx()
-            .model_for_read(&mut &model[..])?
-            .with_input_fact(0, f32::fact([1, 3, side, side]).into())?
-            .into_optimized()?
-            .into_runnable()?;
         Ok(Self {
-            model,
+            net: Net::new(model.to_vec(), side, side)?,
             side,
+            square: true,
             threshold,
         })
     }
@@ -78,7 +78,13 @@ impl PersonDetector {
         let inner_w = ((image.width as f32 * scale) as usize).min(side);
         let inner_h = ((image.height as f32 * scale) as usize).min(side);
         // The network was trained with the picture in the top left corner and grey around it.
-        let mut input = vec![114f32; 3 * side * side];
+        let (wide, tall) = if self.square {
+            (side, side)
+        } else {
+            (whole(inner_w), whole(inner_h))
+        };
+        let plan = self.net.plan(wide, tall)?;
+        let mut input = vec![114f32; 3 * wide * tall];
         for y in 0..inner_h {
             let fy = ((y as f32 + 0.5) / scale - 0.5).clamp(0.0, image.height as f32 - 1.0);
             let (y0, wy) = (fy as usize, fy.fract());
@@ -93,21 +99,21 @@ impl PersonDetector {
                 for c in 0..3 {
                     let upper = at(x0, y0, c) * (1.0 - wx) + at(x1, y0, c) * wx;
                     let lower = at(x0, y1, c) * (1.0 - wx) + at(x1, y1, c) * wx;
-                    input[c * side * side + y * side + x] = upper * (1.0 - wy) + lower * wy;
+                    input[c * wide * tall + y * wide + x] = upper * (1.0 - wy) + lower * wy;
                 }
             }
         }
-        let tensor = Tensor::from_shape(&[1, 3, side, side], &input)?;
-        let outputs = self.model.run(tvec!(tensor.into()))?;
+        let tensor = Tensor::from_shape(&[1, 3, tall, wide], &input)?;
+        let outputs = plan.run(tvec!(tensor.into()))?;
         // One row for each cell of each grid: x, y, width, height, objectness, 80 classes.
         let rows = outputs[0].as_slice::<f32>()?;
-        let cells: usize = STRIDES.iter().map(|s| (side / s).pow(2)).sum();
+        let cells: usize = STRIDES.iter().map(|s| (wide / s) * (tall / s)).sum();
         ensure!(rows.len() == cells * (5 + CLASSES), "not a YOLOX network");
         let mut rows = rows.chunks_exact(5 + CLASSES);
         let mut people = Vec::new();
         for stride in STRIDES {
-            let columns = side / stride;
-            for (i, row) in rows.by_ref().take(columns * columns).enumerate() {
+            let columns = wide / stride;
+            for (i, row) in rows.by_ref().take(columns * (tall / stride)).enumerate() {
                 let score = row[4] * row[5];
                 if score < self.threshold {
                     continue;

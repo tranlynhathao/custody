@@ -19,11 +19,19 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: detections
-          path: ${{ runner.temp }}/faces/detections.jsonl
-      - run: pip install numpy==2.* && python3 bench/faces/measure.py report --data "$RUNNER_TEMP/faces"
+          path: |
+            ${{ runner.temp }}/faces/detections.jsonl
+            ${{ runner.temp }}/faces/timing.jsonl
+
+  # The same times with the next release of the inference library, to see whether it is worth taking.
+  newer-tract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sed -i 's/^tract-onnx = "0.21"/tract-onnx = "0.22"/' crates/custody-video/Cargo.toml && cargo generate-lockfile
+      - run: TIMING_ONLY=1 python3 bench/faces/measure.py run --data "$RUNNER_TEMP/faces"
       - uses: actions/upload-artifact@v4
         with:
-          name: results
-          path: |
-            bench/faces/results.md
-            bench/faces/faces.csv
+          name: timing-newer-tract
+          path: ${{ runner.temp }}/faces/timing.jsonl
