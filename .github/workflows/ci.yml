@@ -33,9 +33,27 @@ jobs:
       - run: cargo test --workspace --locked -- --include-ignored
         env:
           CUSTODY_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
-      # How often the detector finds the computer-generated faces, printed for the record.
-      - run: cargo test -p custody-video --locked --test footage -- --nocapture
       - run: cargo build -p custody-cli --locked && node demo/test.mjs target/debug/custody
+
+  browser:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - run: cargo build -p custody-server --locked
+      - run: npm ci && npx playwright install --with-deps chromium
+        working-directory: e2e
+      - run: node --test-timeout=300000 e2e/web.mjs target/debug/custody-server
+        env:
+          E2E_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
 
   compose:
     runs-on: ubuntu-latest
