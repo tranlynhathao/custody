@@ -31,8 +31,18 @@ CONDITIONS = {
     "h264-33": ("h264", 33), "h264-40": ("h264", 40), "h264-47": ("h264", 47),
     "tilt-10": ("tilt", 10), "tilt-25": ("tilt", 25), "tilt-45": ("tilt", 45),
 }
-# The same damage with the frame brightened first, as a remedy to compare.
-CONDITIONS |= {f"{name}+brightened": CONDITIONS[name] for name in ("dark-30", "dark-10", "dark-5")}
+# Two remedies for the dark: the frame brightened before the search, and brightened and then
+# smoothed, to take out the grain that brightening enlarges.
+DARKS = ("dark-30", "dark-10", "dark-5")
+REMEDIES = ("brightened", "smoothed")
+CONDITIONS |= {f"{name}+{remedy}": CONDITIONS[name] for name in DARKS for remedy in REMEDIES}
+# The same on 500 other images, on which the thresholds for dark frames are chosen.
+CONDITIONS |= {f"{name}+{remedy}@tune": CONDITIONS[name] for name in DARKS for remedy in REMEDIES}
+# The scores a dark frame could be searched with: face, person. The first is the usual pair.
+RULES = [(0.3, 0.2), (0.25, 0.2), (0.2, 0.2), (0.3, 0.1), (0.25, 0.1), (0.2, 0.1), (0.15, 0.1)]
+# A rule for dark frames may hide at most this much more of a picture than the usual search
+# hides of an undamaged one, on average over the three levels of darkness.
+MORE_HIDDEN = 0.02
 
 
 def damage(picture, key, condition):
@@ -83,18 +93,25 @@ def brighten(picture):
     return Image.fromarray(np.clip(pixels * min(MOST, AIM / max(mean, 1.0)) + 0.5, 0, 255).astype(np.uint8))
 
 
-def images_and_truth(data):
+def smooth(picture):
+    """The mean of each pixel and its eight neighbours."""
+    from PIL import ImageFilter
+
+    return picture.filter(ImageFilter.BoxBlur(1))
+
+
+def images_and_truth(data, tune):
     images = data / "images"
     images.mkdir(parents=True, exist_ok=True)
     truth = faces_by_image(fetch(BOXES, data / "validation-boxes.csv"))
     ordered = sorted(truth, key=lambda k: hashlib.sha256(k.encode()).hexdigest())
-    return images, truth, ordered[:SAMPLE]
+    return images, truth, ordered[SAMPLE : 2 * SAMPLE] if tune else ordered[:SAMPLE]
 
 
 def run(data, name):
     from PIL import Image
 
-    images, truth, chosen = images_and_truth(data)
+    images, truth, chosen = images_and_truth(data, name.endswith("@tune"))
     with ThreadPoolExecutor(16) as pool:
         list(pool.map(lambda k: fetch(IMAGE.format(k), images / f"{k}.jpg"), chosen))
     damaged = data / "damaged"
@@ -103,8 +120,11 @@ def run(data, name):
     def make(k):
         picture = Image.open(images / f"{k}.jpg").convert("RGB")
         picture = damage(picture, k, CONDITIONS[name])
-        if name.endswith("+brightened"):
+        remedy = name.removesuffix("@tune").partition("+")[2]
+        if remedy:
             picture = brighten(picture)
+        if remedy == "smoothed":
+            picture = smooth(picture)
         picture.save(damaged / f"{k}.png", compress_level=1)
 
     with ThreadPoolExecutor(os.cpu_count() or 2) as pool:
@@ -130,12 +150,13 @@ def run(data, name):
     print(f"{name}: {len(lines)} images")
 
 
-def areas(record):
+def areas(record, rule=(FACE, PERSON)):
     """What would be pixelated, as fractions of the picture."""
-    faces = [f for f in record["faces"] + record["s_closer"] if f[4] >= FACE]
+    face, person = rule
+    faces = [f for f in record["faces"] + record["s_closer"] if f[4] >= face]
     boxes = [f[:4] for f in faces]
     for x, y, w, h, score in record["s"]:
-        if score < PERSON:
+        if score < person:
             continue
         aspect = record["width"] / record["height"]
         tall = min(h * TALL, w * aspect * WIDE)
@@ -144,7 +165,7 @@ def areas(record):
     return [(x - w * MARGIN, y - h * MARGIN, w * (1 + 2 * MARGIN), h * (1 + 2 * MARGIN)) for x, y, w, h in boxes]
 
 
-def measure(records, tilt):
+def measure(records, tilt, rule=(FACE, PERSON)):
     """The share of faces less than 80 % covered, by height, and how much else is hidden."""
     import numpy as np
 
@@ -157,7 +178,7 @@ def measure(records, tilt):
     for record in records:
         width, height = record["width"], record["height"]
         mask = np.zeros((grid, grid), bool)
-        for x, y, w, h in areas(record):
+        for x, y, w, h in areas(record, rule):
             c0, r0 = max(0, round(x * grid)), max(0, round(y * grid))
             c1, r1 = min(grid, round((x + w) * grid)), min(grid, round((y + h) * grid))
             mask[r0:max(r1, r0 + 1), c0:max(c1, c0 + 1)] = True
@@ -190,23 +211,68 @@ def measure(records, tilt):
     return sum(m for _, m in left) / len(left), len(left), sum(small) / len(small), outside / len(records)
 
 
+def load(data, name):
+    path = next(data.rglob(f"{name}.jsonl"), None)
+    if path is None:
+        raise SystemExit(f"no results for {name}")
+    return [json.loads(line) for line in open(path)]
+
+
+def row(name, result):
+    every, faces, small, outside = result
+    return f"| {name} | {faces} | {100 * every:.1f} % | {100 * small:.1f} % | {100 * outside:.1f} % |"
+
+
 def report(data):
-    rows = ["| Condition | Faces | Left visible | Left visible, under 32 px | Hidden that is no annotated face |",
+    head = ["| Condition | Faces | Left visible | Left visible, under 32 px | Hidden that is no annotated face |",
             "|---|---|---|---|---|"]
+    rows = list(head)
     for name, condition in CONDITIONS.items():
-        path = next(data.rglob(f"{name}.jsonl"), None)
-        if path is None:
-            raise SystemExit(f"no results for {name}")
-        records = [json.loads(line) for line in open(path)]
+        if "+" in name:
+            continue
         tilt = condition[1] if condition and condition[0] == "tilt" else 0
-        every, faces, small, outside = measure(records, tilt)
-        rows.append(f"| {name} | {faces} | {100 * every:.1f} % | {100 * small:.1f} % | {100 * outside:.1f} % |")
+        rows.append(row(name, measure(load(data, name), tilt)))
+
+    # The remedy and the pair of scores for dark frames, chosen on the other images.
+    limit = measure(load(data, "clean"), 0)[3] + MORE_HIDDEN
+    choices = []
+    for remedy in REMEDIES:
+        sets = [load(data, f"{name}+{remedy}@tune") for name in DARKS]
+        for rule in RULES:
+            results = [measure(records, 0, rule) for records in sets]
+            left = sum(r[0] for r in results) / len(results)
+            outside = sum(r[3] for r in results) / len(results)
+            choices.append((left, outside, remedy, rule))
+    left, outside, remedy, rule = min(c for c in choices if c[1] <= limit or c[3] == RULES[0])
+    chosen = list(head)
+    for name in DARKS:
+        chosen.append(row(f"{name}, as it is", measure(load(data, name), 0)))
+        for other in REMEDIES:
+            chosen.append(row(f"{name}, {other}", measure(load(data, f"{name}+{other}"), 0)))
+        chosen.append(row(f"{name}, {remedy}, face {rule[0]} person {rule[1]}",
+                          measure(load(data, f"{name}+{remedy}"), 0, rule)))
+    tuning = [f"| {m} | {f} | {p} | {100 * l:.1f} % | {100 * o:.1f} % |" for l, o, m, (f, p) in choices]
     out = [
         f"The {SAMPLE} test images of `bench/faces`, searched as the service searches them, after damaging each on purpose "
         "(see `measure.py` for what each name means). A face counts as left visible when less than 80 % of its annotated "
         "box would be pixelated. Faces that a tilt moves mostly out of the picture are not counted.",
         "",
         *rows,
+        "",
+        "## Dark frames",
+        "",
+        f"A frame darker than {DARK:.0f} of 255 on average is multiplied up to {AIM:.0f}, at most {MOST:.0f} times, before the search. "
+        f"The remedy and the pair of scores were chosen on {SAMPLE} other images, darkened the same three ways: the fewest "
+        f"faces left visible on average, while hiding at most {100 * MORE_HIDDEN:.0f} points more of the picture than the "
+        f"usual search hides of an undamaged one. Chosen: {remedy}, face {rule[0]}, person {rule[1]}.",
+        "",
+        *chosen,
+        "",
+        "On the choosing images, averaged over the three levels:",
+        "",
+        "| Remedy | Face score | Person score | Left visible | Hidden that is no annotated face |",
+        "|---|---|---|---|---|",
+        *tuning,
     ]
     (HERE / "results.md").write_text("\n".join(out) + "\n")
     print("\n".join(out))
