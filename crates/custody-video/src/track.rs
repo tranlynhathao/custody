@@ -11,6 +11,25 @@ pub struct Key {
     pub rect: Rect,
 }
 
+/// What an area is there to hide.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    /// A face, a head, or whatever a person drew.
+    #[default]
+    Face,
+    /// A television, computer or telephone screen.
+    Screen,
+    /// A number plate, or other writing on a vehicle.
+    Plate,
+}
+
+impl Kind {
+    fn is_face(&self) -> bool {
+        *self == Kind::Face
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Track {
     pub id: u32,
@@ -20,6 +39,8 @@ pub struct Track {
     /// The head of a person who was found, kept hidden whether or not a face is seen.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub person: bool,
+    #[serde(default, skip_serializing_if = "Kind::is_face")]
+    pub kind: Kind,
 }
 
 /// The areas to hide in one video.
@@ -79,6 +100,11 @@ impl Regions {
 
     /// The areas hidden at time `t`, moving in a straight line between keys.
     pub fn at(&self, t: f32) -> impl Iterator<Item = Rect> + '_ {
+        self.areas(t).map(|(_, rect)| rect)
+    }
+
+    /// The same with what each area hides.
+    pub fn areas(&self, t: f32) -> impl Iterator<Item = (Kind, Rect)> + '_ {
         self.tracks
             .iter()
             .filter(|track| track.on)
@@ -89,20 +115,21 @@ impl Regions {
                 }
                 let next = track.keys.partition_point(|k| k.t <= t);
                 if next == 0 {
-                    return Some(first.rect);
+                    return Some((track.kind, first.rect));
                 }
                 let Some(b) = track.keys.get(next) else {
-                    return Some(last.rect);
+                    return Some((track.kind, last.rect));
                 };
                 let a = &track.keys[next - 1];
                 let f = (t - a.t) / (b.t - a.t);
                 let mix = |p: f32, q: f32| p + (q - p) * f;
-                Some(Rect {
+                let rect = Rect {
                     x: mix(a.rect.x, b.rect.x),
                     y: mix(a.rect.y, b.rect.y),
                     w: mix(a.rect.w, b.rect.w),
                     h: mix(a.rect.h, b.rect.h),
-                })
+                };
+                Some((track.kind, rect))
             })
     }
 }
@@ -167,6 +194,7 @@ impl Tracker {
                         on: true,
                         keys: vec![Key { t, rect }],
                         person: false,
+                        kind: Kind::Face,
                     });
                     self.tracks.len() - 1
                 })
@@ -195,6 +223,8 @@ pub struct Seen {
     pub t: f32,
     pub faces: Vec<Rect>,
     pub people: Vec<Body>,
+    pub screens: Vec<Rect>,
+    pub plates: Vec<Rect>,
 }
 
 /// Is the middle of this face where the head of this person should be?
@@ -297,7 +327,29 @@ pub fn join(frames: &[Seen]) -> Regions {
             on: true,
             keys,
             person: true,
+            kind: Kind::Face,
         });
+    }
+    // Screens stand still, as people nearly do; a plate that is lost for a second is gone.
+    for (kind, lost_after) in [
+        (Kind::Screen, PERSON_LOST_AFTER),
+        (Kind::Plate, FACE_LOST_AFTER),
+    ] {
+        let mut followed = Tracker::new(lost_after);
+        for frame in frames {
+            let boxes = match kind {
+                Kind::Screen => &frame.screens,
+                _ => &frame.plates,
+            };
+            followed.push(frame.t, boxes);
+        }
+        for track in followed.finish().tracks {
+            regions.tracks.push(Track {
+                id: regions.tracks.len() as u32 + 1,
+                kind,
+                ..track
+            });
+        }
     }
     regions
 }
@@ -382,6 +434,7 @@ mod tests {
                     t: n as f32 * 0.1,
                     faces: if n == 15 { vec![face] } else { vec![] },
                     people: vec![body(x)],
+                    ..Seen::default()
                 }
             })
             .collect();
@@ -401,11 +454,38 @@ mod tests {
     }
 
     #[test]
+    fn screens_and_plates_are_followed_apart_and_can_be_switched_off() {
+        let frames: Vec<Seen> = (0..3)
+            .map(|n| Seen {
+                t: n as f32 * 0.1,
+                faces: vec![face(0.1)],
+                screens: vec![face(0.4)],
+                plates: vec![face(0.7)],
+                ..Seen::default()
+            })
+            .collect();
+        let mut regions = join(&frames);
+        assert_eq!(regions.check(), Ok(()));
+        let kinds: Vec<(u32, Kind)> = regions.tracks.iter().map(|t| (t.id, t.kind)).collect();
+        assert_eq!(
+            kinds,
+            [(1, Kind::Face), (2, Kind::Screen), (3, Kind::Plate)]
+        );
+        let text = serde_json::to_string(&regions).unwrap();
+        // A face is written as it always was, so what was saved before reads the same.
+        assert_eq!(text.matches("\"kind\"").count(), 2, "{text}");
+        assert_eq!(serde_json::from_str::<Regions>(&text).unwrap(), regions);
+        regions.tracks[2].on = false;
+        assert_eq!(regions.at(0.1).count(), 2);
+    }
+
+    #[test]
     fn a_person_without_any_face_still_has_the_head_hidden() {
         let frames = [Seen {
             t: 0.0,
             faces: vec![],
             people: vec![body(0.3)],
+            ..Seen::default()
         }];
         let regions = join(&frames);
         assert_eq!(regions.at(0.0).collect::<Vec<_>>(), [body(0.3).head]);

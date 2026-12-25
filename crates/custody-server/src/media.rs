@@ -8,7 +8,7 @@ use crate::policy::Action;
 use crate::store::{root_of, CHUNK};
 use crate::App;
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -18,10 +18,11 @@ use custody_core::merkle::leaf_hash;
 use custody_video::detect::{self, Detector};
 use custody_video::ffmpeg::{self, Limits};
 use custody_video::person::PersonDetector;
-use custody_video::redact;
-use custody_video::track::Regions;
+use custody_video::redact::{self, Plates};
+use custody_video::track::{Kind as Area, Regions};
 use futures::StreamExt;
 use object_store::{path::Path as Key, ObjectStore, PutPayload};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -30,10 +31,18 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const SERVICE: &str = "service";
 
+/// What a person asked to be looked for besides faces.
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Wanted {
+    pub screens: bool,
+    pub plates: bool,
+}
+
 #[derive(Clone, Copy)]
 pub enum Kind {
     Preview,
-    Detect,
+    Detect(Wanted),
     Render,
 }
 
@@ -41,7 +50,7 @@ impl Kind {
     fn name(self) -> &'static str {
         match self {
             Kind::Preview => "preview",
-            Kind::Detect => "detect",
+            Kind::Detect(_) => "detect",
             Kind::Render => "render",
         }
     }
@@ -83,12 +92,26 @@ async fn blocking<T: Send + 'static>(
 }
 
 /// What the name of a redacted copy says about it.
-fn taken_out(regions: &Regions) -> &'static str {
-    let faces = regions.tracks.iter().any(|t| t.on);
-    match (faces, !regions.sound.is_empty()) {
-        (true, true) => "faces and sound hidden",
-        (false, true) => "sound removed",
-        _ => "faces hidden",
+fn taken_out(regions: &Regions) -> String {
+    let shows = |kind| regions.tracks.iter().any(|t| t.on && t.kind == kind);
+    let mut things: Vec<&str> = [
+        (Area::Face, "faces"),
+        (Area::Screen, "screens"),
+        (Area::Plate, "plates"),
+    ]
+    .into_iter()
+    .filter_map(|(kind, name)| shows(kind).then_some(name))
+    .collect();
+    if !regions.sound.is_empty() {
+        if things.is_empty() {
+            return "sound removed".into();
+        }
+        things.push("sound");
+    }
+    match things.split_last() {
+        None => "faces hidden".into(),
+        Some((last, [])) => format!("{last} hidden"),
+        Some((last, before)) => format!("{} and {last} hidden", before.join(", ")),
     }
 }
 
@@ -138,7 +161,7 @@ impl App {
             let _ = app.set_job(&job, "running", None, None).await;
             let outcome = match kind {
                 Kind::Preview => app.make_preview(&item).await.map(|()| None),
-                Kind::Detect => app.detect(&item).await.map(|()| None),
+                Kind::Detect(wanted) => app.detect(&item, wanted).await.map(|()| None),
                 Kind::Render => app.render(&item, &who).await.map(Some),
             };
             let _ = match outcome {
@@ -248,15 +271,20 @@ impl App {
         Ok(())
     }
 
-    async fn detect(&self, item: &str) -> Result<()> {
+    async fn detect(&self, item: &str, wanted: Wanted) -> Result<()> {
         let (_, size, _) = self.live_item(item).await?;
         let scratch = Scratch::new()?;
         let source = self.materialize(item, size, &scratch).await?;
         let regions = blocking(move || {
+            let also = redact::Also {
+                screens: wanted.screens,
+                plates: wanted.plates.then(Plates::shipped).transpose()?,
+            };
             redact::find_faces(
                 &source,
                 &Detector::new(detect::THRESHOLD, true)?,
                 Some(&PersonDetector::shipped()?),
+                &also,
                 redact::Search::default(),
                 Limits::default(),
             )
@@ -382,12 +410,13 @@ pub async fn detect(
     State(app): State<Arc<App>>,
     who: Principal,
     Path(id): Path<String>,
+    Query(wanted): Query<Wanted>,
 ) -> Result<(StatusCode, Json<Value>)> {
     let item = app.item(&who, &id, Action::Redact).await?;
     if item.deleted_at.is_some() {
         return Err(Error::NotFound);
     }
-    let job = app.start_job(Kind::Detect, &id, &who.user).await?;
+    let job = app.start_job(Kind::Detect(wanted), &id, &who.user).await?;
     Ok((StatusCode::ACCEPTED, Json(json!({ "job": job }))))
 }
 
@@ -598,4 +627,60 @@ pub async fn waveform(
         blocking(move || redact::peaks(&source, PEAKS, Limits::default())).await?;
     app.record_view(&who, &case, Some(&id), "sound").await?;
     Ok(Json(json!({ "seconds": seconds, "peaks": peaks })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use custody_video::track::{Span, Track};
+    use custody_video::Rect;
+
+    #[test]
+    fn the_name_of_a_copy_says_what_was_taken_out() {
+        let track = |kind, on| Track {
+            id: 1,
+            on,
+            keys: vec![custody_video::track::Key {
+                t: 0.0,
+                rect: Rect {
+                    x: 0.1,
+                    y: 0.1,
+                    w: 0.1,
+                    h: 0.1,
+                },
+            }],
+            person: false,
+            kind,
+        };
+        let sound = vec![Span {
+            from: 0.0,
+            to: 1.0,
+            beep: false,
+        }];
+        let named = |tracks, sound| taken_out(&Regions { tracks, sound });
+        assert_eq!(named(vec![], vec![]), "faces hidden");
+        assert_eq!(named(vec![], sound.clone()), "sound removed");
+        assert_eq!(
+            named(vec![track(Area::Plate, true)], vec![]),
+            "plates hidden"
+        );
+        assert_eq!(
+            named(
+                vec![track(Area::Face, true), track(Area::Plate, false)],
+                sound.clone()
+            ),
+            "faces and sound hidden"
+        );
+        assert_eq!(
+            named(
+                vec![
+                    track(Area::Face, true),
+                    track(Area::Screen, true),
+                    track(Area::Plate, true)
+                ],
+                vec![]
+            ),
+            "faces, screens and plates hidden"
+        );
+    }
 }

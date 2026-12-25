@@ -75,3 +75,5 @@ th { color: var(--muted); font-weight: 500; border-top: 0; }
 .wave .cut.beep { background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--warn) 45%, transparent) 0 6px, transparent 6px 12px); border-color: var(--warn); }
 .stretches { display: grid; gap: .3rem; margin-bottom: .5rem; }
 .stretch input { width: 6.5rem; }
+.want { display: inline-flex; gap: .3rem; align-items: center; }
+.kinds:empty { display: none; }

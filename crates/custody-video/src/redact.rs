@@ -1,9 +1,11 @@
 //! Detection over a whole video, and the hidden copy made from the reviewed areas.
 
-use crate::detect::{Detector, Face, Image};
+use crate::detect::{Detector, Image};
 use crate::ffmpeg::{probe, samples, Audio, Encoder, Frames, Limits, Sound};
 use crate::person::{self, PersonDetector};
-use crate::track::{around, join, Body, Regions, Seen, Span};
+use crate::plate::PlateDetector;
+use crate::text::TextDetector;
+use crate::track::{around, join, Body, Kind, Regions, Seen, Span};
 use crate::Rect;
 use anyhow::{ensure, Result};
 use std::io::Write;
@@ -63,6 +65,48 @@ fn moved(a: &[u8], b: &[u8]) -> bool {
     changed.count() as f32 > MOVED * a.len() as f32
 }
 
+/// The score from which a screen is hidden, and from which a vehicle is searched for its plate.
+/// Both from the measurement in `bench/things`.
+const SCREEN: f32 = 0.02;
+const VEHICLE: f32 = 0.2;
+const PLATE: f32 = 0.5;
+const WRITING: f32 = 0.7;
+/// The longer side, in pixels, to which a vehicle is scaled for each of the two searches.
+const PLATE_SIDE: usize = 640;
+const WRITING_SIDE: usize = 640;
+/// No more vehicles than this are searched in one picture, the surest first.
+const VEHICLES_SEARCHED: usize = 20;
+
+/// Finds number plates on a vehicle: one detector trained on plates, and one that finds writing
+/// of any kind, for the plates of countries the first has not seen.
+pub struct Plates {
+    plates: PlateDetector,
+    writing: TextDetector,
+}
+
+impl Plates {
+    pub fn shipped() -> Result<Self> {
+        Ok(Self {
+            plates: PlateDetector::new(PLATE)?,
+            writing: TextDetector::new(WRITING)?,
+        })
+    }
+
+    fn search(&self, image: Image, vehicle: Rect) -> Result<Vec<Rect>> {
+        let plates = self.plates.detect_in(image, vehicle, PLATE_SIDE)?;
+        let writing = self.writing.detect_in(image, vehicle, WRITING_SIDE)?;
+        let both = plates.into_iter().map(|p| p.rect);
+        Ok(both.chain(writing.into_iter().map(|w| w.rect)).collect())
+    }
+}
+
+/// What is looked for besides faces. Both need the person detector, which finds these too.
+#[derive(Default)]
+pub struct Also {
+    pub screens: bool,
+    pub plates: Option<Plates>,
+}
+
 /// A picture darker than this on average is multiplied up, towards `LIT` and at most `MOST`
 /// times, smoothed to take out the grain that this enlarges, and searched with lower scores.
 /// Chosen by the measurement in `bench/conditions`.
@@ -110,8 +154,14 @@ fn lit(data: &[u8], width: usize, height: usize, gain: f32) -> Vec<u8> {
 
 /// Added around each area before it is hidden.
 pub const MARGIN: f32 = 0.15;
-/// Blocks across the shorter side of an area: too few to recognise a face.
-const BLOCKS: usize = 5;
+/// Blocks across the shorter side of an area: too few to recognise a face, and for a plate or a
+/// screen fewer still, as letters are read from less.
+fn blocks(kind: Kind) -> usize {
+    match kind {
+        Kind::Face => 5,
+        Kind::Screen | Kind::Plate => 3,
+    }
+}
 
 /// The longer side is at most `max`, and both sides are even.
 fn fit(width: u32, height: u32, max: u32) -> (u32, u32) {
@@ -122,7 +172,12 @@ fn fit(width: u32, height: u32, max: u32) -> (u32, u32) {
 
 /// What one frame shows. With a person detector, the face detector also looks again, closer, at
 /// the upper part of each person.
-fn look(detector: &Detector, people: Option<&PersonDetector>, image: Image) -> Result<Seen> {
+fn look(
+    detector: &Detector,
+    people: Option<&PersonDetector>,
+    also: &Also,
+    image: Image,
+) -> Result<Seen> {
     let lightened = gain(image.data).map(|g| lit(image.data, image.width, image.height, g));
     let (image, face_score, person_score) = match &lightened {
         Some(data) => (
@@ -134,8 +189,26 @@ fn look(detector: &Detector, people: Option<&PersonDetector>, image: Image) -> R
     };
     let mut faces = detector.detect_from(image, face_score)?;
     let mut bodies = Vec::new();
+    let mut screens = Vec::new();
+    let mut plates = Vec::new();
     if let Some(people) = people {
-        let found = people.detect_from(image, person_score.unwrap_or(people.threshold))?;
+        // One look finds people, screens and vehicles alike.
+        let kinds = [
+            (person::PEOPLE, person_score.unwrap_or(people.threshold)),
+            (person::SCREENS, SCREEN),
+            (person::VEHICLES, VEHICLE),
+        ];
+        let mut lists = people.detect_kinds(image, &kinds)?.into_iter();
+        let mut next = || lists.next().unwrap_or_default();
+        let (found, shown, vehicles) = (next(), next(), next());
+        if also.screens {
+            screens = shown.iter().map(|s| s.rect).collect();
+        }
+        if let Some(finder) = &also.plates {
+            for vehicle in vehicles.iter().take(VEHICLES_SEARCHED) {
+                plates.extend(finder.search(image, vehicle.rect)?);
+            }
+        }
         for person in found
             .iter()
             .filter(|p| p.score >= person::LOOK_CLOSER)
@@ -156,22 +229,24 @@ fn look(detector: &Detector, people: Option<&PersonDetector>, image: Image) -> R
             .filter(|b| b.head.is_valid())
             .collect();
     }
+    faces.sort_by(|a, b| b.score.total_cmp(&a.score));
     Ok(Seen {
         t: 0.0,
-        faces: merged(faces),
+        faces: merged(faces.into_iter().map(|f| f.rect)),
         people: bodies,
+        screens,
+        plates: merged(plates),
     })
 }
 
-/// One box for each face that was found more than once: the box around all the finds, so that
+/// One box for each thing that was found more than once: the box around all the finds, so that
 /// nothing any of them would hide is left out.
-fn merged(mut faces: Vec<Face>) -> Vec<Rect> {
-    faces.sort_by(|a, b| b.score.total_cmp(&a.score));
+fn merged(found: impl IntoIterator<Item = Rect>) -> Vec<Rect> {
     let mut kept: Vec<Rect> = Vec::new();
-    for face in faces {
-        match kept.iter_mut().find(|k| k.iou(&face.rect) > 0.3) {
-            Some(k) => *k = around(*k, face.rect),
-            None => kept.push(face.rect),
+    for one in found {
+        match kept.iter_mut().find(|k| k.iou(&one) > 0.3) {
+            Some(k) => *k = around(*k, one),
+            None => kept.push(one),
         }
     }
     kept
@@ -182,9 +257,14 @@ pub fn find_faces(
     source: &Path,
     detector: &Detector,
     people: Option<&PersonDetector>,
+    also: &Also,
     search: Search,
     limits: Limits,
 ) -> Result<Regions> {
+    ensure!(
+        people.is_some() || (!also.screens && also.plates.is_none()),
+        "screens and vehicles are found by the person detector"
+    );
     let info = probe(source)?;
     let fps = info.fps.min(DETECT_FPS);
     let (width, height) = fit(info.width, info.height, 1280);
@@ -211,7 +291,7 @@ pub fn find_faces(
                             width,
                             height,
                         };
-                        let mut seen = look(detector, people, image)?;
+                        let mut seen = look(detector, people, also, image)?;
                         seen.t = (f64::from(n) / fps) as f32;
                         found.push(seen);
                     }
@@ -263,7 +343,7 @@ pub fn find_faces(
 }
 
 /// Replaces the area with a few blocks of its average colour.
-pub fn pixelate(frame: &mut [u8], width: usize, height: usize, area: Rect) {
+pub fn pixelate(frame: &mut [u8], width: usize, height: usize, area: Rect, kind: Kind) {
     let left = (area.x * width as f32).floor() as usize;
     let top = (area.y * height as f32).floor() as usize;
     let right = (((area.x + area.w) * width as f32).ceil() as usize).min(width);
@@ -271,7 +351,7 @@ pub fn pixelate(frame: &mut [u8], width: usize, height: usize, area: Rect) {
     if left >= right || top >= bottom {
         return;
     }
-    let block = ((right - left).min(bottom - top) / BLOCKS).max(8);
+    let block = ((right - left).min(bottom - top) / blocks(kind)).max(8);
     for y0 in (top..bottom).step_by(block) {
         for x0 in (left..right).step_by(block) {
             let (x1, y1) = ((x0 + block).min(right), (y0 + block).min(bottom));
@@ -353,13 +433,9 @@ pub fn render(source: &Path, target: &Path, regions: &Regions, limits: Limits) -
     let mut frame = Vec::new();
     let mut n = 0u64;
     while frames.next_into(&mut frame)? {
-        for area in regions.at((n as f64 / info.fps) as f32) {
-            pixelate(
-                &mut frame,
-                width as usize,
-                height as usize,
-                area.grown(MARGIN),
-            );
+        for (kind, area) in regions.areas((n as f64 / info.fps) as f32) {
+            let area = area.grown(MARGIN);
+            pixelate(&mut frame, width as usize, height as usize, area, kind);
         }
         encoder.write(&frame)?;
         n += 1;
