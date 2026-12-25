@@ -242,10 +242,21 @@ test("heads are found, and a stretch of sound picked on the curve is silent in t
   const loudest = (part) => part.reduce((m, s) => Math.max(m, Math.abs(s)), 0);
   assert.ok(loudest(heard.subarray(0, from)) > 2000 && loudest(heard.subarray(to, 7 * 48000)) > 2000);
 
+  // The log grows while the page is checking it, as it does when others are at work.
+  await page.route("**/api/log/consistency*", async (route) => {
+    await api(olga, `/api/items/${item}`);
+    await route.continue();
+  });
+  await page.reload();
+  await page.getByText("proofs check out").waitFor();
+  assert.equal(await page.getByText("PROOF FAILED").count(), 0);
+  await page.unroute("**/api/log/consistency*");
+
   // The page at a desk and on a phone, light and dark: nothing scrolls sideways.
   await page.reload();
   await page.locator(".wave path").waitFor({ state: "attached" });
   await page.getByLabel("start of stretch 1 in seconds").waitFor();
+  await page.getByText("proofs check out").waitFor();
   await page.waitForFunction(() => document.querySelector("video")?.readyState >= 2);
   for (const [width, height] of [[1440, 1100], [390, 844]]) {
     for (const colorScheme of ["light", "dark"]) {

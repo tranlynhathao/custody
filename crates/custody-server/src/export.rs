@@ -266,6 +266,8 @@ pub async fn checkpoint(State(app): State<Arc<App>>, _who: Principal) -> Result<
 #[derive(Deserialize)]
 pub struct From {
     from: u64,
+    /// The size the reader holds; the newest when absent.
+    to: Option<u64>,
 }
 
 pub async fn consistency(
@@ -277,10 +279,12 @@ pub async fn consistency(
     let size = custody_core::note::Checkpoint::open(&checkpoint, &app.ledger.verifier())
         .map_err(anyhow::Error::from)?
         .size;
-    if q.from > size {
+    // A reader checks against a checkpoint it already has, and the log may have grown since.
+    let to = q.to.unwrap_or(size);
+    if q.from > to || to > size {
         return Err(Error::BadRequest("no such tree size"));
     }
-    let proof = app.ledger.consistency_proof(q.from, size).await;
+    let proof = app.ledger.consistency_proof(q.from, to).await;
     Ok(Json(
         json!({ "old_size": q.from, "proof": encode_proof(&proof), "checkpoint": checkpoint }),
     ))

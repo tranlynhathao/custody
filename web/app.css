@@ -52,8 +52,8 @@ th { color: var(--muted); font-weight: 500; border-top: 0; }
 .box.selected { border-color: #4ac3ff; background: rgb(74 195 255 / .22); }
 .box i { position: absolute; right: -7px; bottom: -7px; width: 14px; height: 14px; background: #fff; border: 2px solid #000; border-radius: 3px; cursor: nwse-resize; }
 .lanes { display: grid; gap: 3px; margin: .6rem 0; max-height: 210px; overflow-y: auto; }
-.lane { display: grid; grid-template-columns: 4.5rem 1fr auto auto; gap: .4rem; align-items: center; }
-.lane button { padding: .1rem .5rem; font-size: 13px; }
+.lane { display: grid; grid-template-columns: 5rem 1fr auto auto; gap: .4rem; align-items: center; }
+.lane button { padding: .1rem .5rem; font-size: 13px; white-space: nowrap; }
 .track { position: relative; overflow: hidden; height: 16px; background: var(--bg); border-radius: 4px; cursor: pointer; }
 .span { position: absolute; top: 2px; bottom: 2px; min-width: 3px; background: #e0a800; border-radius: 3px; }
 .lane.off .span { background: var(--muted); opacity: .4; }

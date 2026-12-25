@@ -511,8 +511,7 @@ async function checkHistory(data) {
   let grew = "first checkpoint this browser has seen";
   if (remembered) {
     const old = await openCheckpoint(remembered, key);
-    const proof = old.size && old.size < now.size ? (await get(`/api/log/consistency?from=${old.size}`)).proof.map(b64d) : [];
-    // The log may have grown again while the proof was fetched; then check on the next visit.
+    const proof = old.size && old.size < now.size ? (await get(`/api/log/consistency?from=${old.size}&to=${now.size}`)).proof.map(b64d) : [];
     const ok = old.size <= now.size && (await verifyConsistency(old.size, now.size, proof, old.root, now.root).catch(() => false));
     grew = ok ? `extends what this browser saw before (${old.size} entries)` : null;
   }
