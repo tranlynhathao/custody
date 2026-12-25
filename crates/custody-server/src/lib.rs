@@ -9,6 +9,7 @@ pub mod ledger;
 pub mod media;
 pub mod policy;
 pub mod retention;
+pub mod shared;
 pub mod store;
 pub mod upload;
 pub mod web;
@@ -61,6 +62,10 @@ pub struct App {
     pub max_upload: u64,
     pub witnesses: Witnesses,
     uploading: Mutex<HashSet<String>>,
+    /// The name of this process among those sharing the database.
+    pub instance: String,
+    /// Held open for as long as this instance lives.
+    _alive: deadpool_postgres::ClientWrapper,
     /// Video work is heavy: one job at a time.
     pub media: tokio::sync::Semaphore,
 }
@@ -91,11 +96,13 @@ impl App {
         let db = deadpool_postgres::Pool::builder(manager)
             .max_size(16)
             .build()?;
-        let client = db.get().await.context("connect to the database")?;
-        client
+        let mut client = db.get().await.context("connect to the database")?;
+        let tables = shared::hold(&mut client, shared::SCHEMA).await?;
+        tables
             .batch_execute(include_str!("schema.sql"))
             .await
             .context("create the schema")?;
+        tables.commit().await?;
         let ledger = Ledger::open(
             &client,
             config.signer,
@@ -104,7 +111,11 @@ impl App {
         )
         .await?;
         drop(client);
+        let instance = new_id();
+        let alive = shared::announce(db.get().await?, &instance).await?;
         let app = Arc::new(App {
+            instance,
+            _alive: alive,
             db,
             chunks: Chunks(config.store),
             auth: config.auth,
@@ -115,16 +126,23 @@ impl App {
             uploading: Mutex::default(),
             media: tokio::sync::Semaphore::new(1),
         });
-        // Jobs that were running when the service stopped will not finish.
-        let client = app.db.get().await?;
-        let interrupted = "UPDATE jobs SET status = 'failed', error = 'the service stopped' WHERE status IN ('queued', 'running')";
-        client.execute(interrupted, &[]).await?;
-        drop(client);
+        // Jobs of instances that died will not finish.
+        app.fail_abandoned_jobs().await?;
         app.purge_unfinished()
             .await
             .map_err(anyhow::Error::new)
             .context("finish deletions")?;
         Ok(app)
+    }
+
+    /// Now and then, fails the jobs of instances that have died.
+    pub async fn keep_house(self: Arc<Self>, every: std::time::Duration) {
+        loop {
+            tokio::time::sleep(every).await;
+            if let Err(e) = self.fail_abandoned_jobs().await {
+                tracing::error!("cannot check for abandoned jobs: {e}");
+            }
+        }
     }
 
     /// Shows the witnesses the newest tree now and then, so that little of the log is ever
@@ -134,16 +152,20 @@ impl App {
             return;
         }
         loop {
-            let mut turn = self.witnesses.turn().await;
-            match self.checkpoint_now().await {
-                Ok((note, size)) => {
-                    turn.sign(&self.ledger, &note, size).await;
-                }
-                Err(e) => tracing::error!("cannot read the log: {e}"),
+            if let Err(e) = self.show_witnesses().await {
+                tracing::error!("cannot show the witnesses the log: {e}");
             }
-            drop(turn);
             tokio::time::sleep(every).await;
         }
+    }
+
+    /// The newest checkpoint, with every cosignature that can be had.
+    pub async fn show_witnesses(&self) -> Result<String> {
+        let mut turn = self.witnesses.turn().await;
+        let mut held = self.db.get().await?;
+        let _others = shared::hold(&mut held, shared::WITNESSES).await?;
+        let (note, size) = self.checkpoint_now().await?;
+        Ok(turn.sign(&self.ledger, &note, size).await.0)
     }
 
     async fn checkpoint_now(&self) -> Result<(String, u64)> {
@@ -232,7 +254,7 @@ impl App {
     ) -> Result<()> {
         let mut db = self.db.get().await?;
         let mut log = self.ledger.writer(&db).await?;
-        let tx = db.transaction().await?;
+        let tx = log.transaction(&mut db).await?;
         let draft = Draft {
             actor: actor.into(),
             case: case.into(),

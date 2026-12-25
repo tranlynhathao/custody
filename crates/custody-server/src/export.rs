@@ -4,6 +4,7 @@ use crate::auth::Principal;
 use crate::error::{Error, Result};
 use crate::ledger::{Draft, Writer};
 use crate::policy::Action;
+use crate::shared;
 use crate::store::CHUNK;
 use crate::App;
 use axum::body::Body;
@@ -92,9 +93,11 @@ pub async fn create(
     ids.dedup();
     let export_id = crate::new_id();
     let mut turn = app.witnesses.turn().await;
+    let mut held = app.db.get().await?;
+    let others = shared::hold(&mut held, shared::WITNESSES).await?;
     let mut db = app.db.get().await?;
     let mut log = app.ledger.writer(&db).await?;
-    let tx = db.transaction().await?;
+    let tx = log.transaction(&mut db).await?;
     let mut sources = Vec::new();
     let mut items = Vec::new();
     for id in &ids {
@@ -158,7 +161,7 @@ pub async fn create(
             .ok_or(Error::Unavailable(
                 "too few witnesses have signed the log: nothing was handed out",
             ))?;
-    drop(turn);
+    drop((others, turn));
     let bundle = Bundle {
         format: FORMAT.into(),
         scope: Scope::Export {
@@ -257,9 +260,7 @@ pub async fn download(
 }
 
 pub async fn checkpoint(State(app): State<Arc<App>>, _who: Principal) -> Result<String> {
-    let mut turn = app.witnesses.turn().await;
-    let (note, size) = app.checkpoint_now().await?;
-    Ok(turn.sign(&app.ledger, &note, size).await.0)
+    app.show_witnesses().await
 }
 
 #[derive(Deserialize)]
@@ -272,13 +273,14 @@ pub async fn consistency(
     _who: Principal,
     Query(q): Query<From>,
 ) -> Result<Json<Value>> {
-    let mut turn = app.witnesses.turn().await;
-    let (note, size) = app.checkpoint_now().await?;
+    let checkpoint = app.show_witnesses().await?;
+    let size = custody_core::note::Checkpoint::open(&checkpoint, &app.ledger.verifier())
+        .map_err(anyhow::Error::from)?
+        .size;
     if q.from > size {
         return Err(Error::BadRequest("no such tree size"));
     }
     let proof = app.ledger.consistency_proof(q.from, size).await;
-    let checkpoint = turn.sign(&app.ledger, &note, size).await.0;
     Ok(Json(
         json!({ "old_size": q.from, "proof": encode_proof(&proof), "checkpoint": checkpoint }),
     ))
@@ -291,6 +293,8 @@ pub async fn full_log(State(app): State<Arc<App>>, who: Principal) -> Result<Jso
     }
     app.record_view(&who, "", None, "log").await?;
     let mut turn = app.witnesses.turn().await;
+    let mut held = app.db.get().await?;
+    let _others = shared::hold(&mut held, shared::WITNESSES).await?;
     let db = app.db.get().await?;
     let log = app.ledger.writer(&db).await?;
     let rows = db

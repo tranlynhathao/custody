@@ -178,8 +178,23 @@ pub async fn patch(
     let offset =
         number(&headers, "upload-offset").ok_or(Error::BadRequest("Upload-Offset is required"))?;
     let _lock = app.lock_upload(&id)?;
-    let upload = find(&app, &id, &who).await?;
-    app.authorize(&who, &upload.case, None, Action::Upload)
+    app.claim_upload(&id).await?;
+    let done = receive(&app, &who, &id, offset, body).await;
+    app.release_upload(&id).await?;
+    done
+}
+
+/// The body of one PATCH, once this request alone may write to the upload.
+async fn receive(
+    app: &Arc<App>,
+    who: &Principal,
+    id: &str,
+    offset: u64,
+    body: Body,
+) -> Result<Response> {
+    let id = id.to_string();
+    let upload = find(app, &id, who).await?;
+    app.authorize(who, &upload.case, None, Action::Upload)
         .await?;
     if offset != upload.received {
         return Err(Error::Conflict(
@@ -275,7 +290,7 @@ impl App {
     async fn finish_upload(self: &Arc<Self>, id: &str) -> Result<()> {
         let mut db = self.db.get().await?;
         let mut log = self.ledger.writer(&db).await?;
-        let tx = db.transaction().await?;
+        let tx = log.transaction(&mut db).await?;
         let row = tx
             .query_one("SELECT case_id, actor, name, media_type, length FROM uploads WHERE id = $1 AND NOT done", &[&id])
             .await?;

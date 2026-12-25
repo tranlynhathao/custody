@@ -2,16 +2,17 @@
 //! and is compared with the last signed checkpoint before the service accepts anything.
 
 use crate::error::{Error, Result};
+use crate::shared;
 use anyhow::{bail, Context};
 use custody_core::entry::{Entry, Event};
 use custody_core::merkle::{leaf_hash, Hash, Tree};
 use custody_core::note::{Checkpoint, NoteSigner, VerifierKey};
-use deadpool_postgres::Transaction;
+use deadpool_postgres::{Object, Transaction};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use time::format_description::well_known::Rfc3339;
 use tokio::sync::{Mutex, MutexGuard};
-use tokio_postgres::Client;
+use tokio_postgres::{Client, GenericClient};
 
 pub fn now() -> String {
     let t = time::OffsetDateTime::now_utc();
@@ -44,19 +45,15 @@ pub struct Ledger {
     state: Mutex<State>,
 }
 
-async fn load(db: &Client) -> anyhow::Result<State> {
-    let mut state = State::default();
-    for row in db
-        .query("SELECT seq, subject, data FROM log ORDER BY seq", &[])
-        .await?
-    {
-        let (seq, subject, data): (i64, String, String) = (row.get(0), row.get(1), row.get(2));
+impl State {
+    /// Takes the next row of the log, after checking that it follows the rows before it.
+    fn push(&mut self, seq: i64, subject: String, data: &str) -> anyhow::Result<()> {
         let entry =
-            Entry::decode(&data).with_context(|| format!("log row {seq} is not an entry"))?;
-        if seq as u64 != state.tree.len() || entry.seq != seq as u64 || entry.subject() != subject {
+            Entry::decode(data).with_context(|| format!("log row {seq} is not an entry"))?;
+        if seq as u64 != self.tree.len() || entry.seq != seq as u64 || entry.subject() != subject {
             bail!("log row {seq} is out of place: rows are missing or were edited");
         }
-        let (n, prev) = state
+        let (n, prev) = self
             .heads
             .get(&subject)
             .map_or((0, None), |(n, h)| (*n, Some(h.clone())));
@@ -64,9 +61,31 @@ async fn load(db: &Client) -> anyhow::Result<State> {
             bail!("log row {seq} does not continue the history of {subject}");
         }
         let leaf = leaf_hash(data.as_bytes());
-        state.tree.push(leaf);
-        state.heads.insert(subject, (n + 1, hex::encode(leaf)));
+        self.tree.push(leaf);
+        self.heads.insert(subject, (n + 1, hex::encode(leaf)));
+        Ok(())
     }
+
+    /// Takes in the rows written since it last looked, by this instance or by another. Rows
+    /// become visible in order, as only one writer commits at a time.
+    async fn catch_up<C: GenericClient>(&mut self, db: &C) -> anyhow::Result<()> {
+        let from = self.tree.len() as i64;
+        for row in db
+            .query(
+                "SELECT seq, subject, data FROM log WHERE seq >= $1 ORDER BY seq",
+                &[&from],
+            )
+            .await?
+        {
+            self.push(row.get(0), row.get(1), row.get(2))?;
+        }
+        Ok(())
+    }
+}
+
+async fn load(db: &Client) -> anyhow::Result<State> {
+    let mut state = State::default();
+    state.catch_up(db).await?;
     Ok(state)
 }
 
@@ -127,11 +146,14 @@ impl Ledger {
         state.tree.consistency_proof(old, size).unwrap_or_default()
     }
 
-    /// Takes the write lock. Entries count only after [`Writer::commit`].
+    /// The log as it now stands, held against other requests of this instance. To write, open
+    /// the transaction with [`Writer::transaction`]; entries count only after [`Writer::commit`].
     pub async fn writer(&self, db: &Client) -> Result<Writer<'_>> {
         let mut state = self.state.lock().await;
         if state.stale {
             *state = load(db).await?;
+        } else {
+            state.catch_up(db).await?;
         }
         Ok(Writer {
             ledger: self,
@@ -148,6 +170,17 @@ pub struct Writer<'a> {
 }
 
 impl Writer<'_> {
+    /// A transaction in which nobody else, in this instance or another, can write to the log or
+    /// run a step that writes to it. Checks made inside it still hold when it commits.
+    pub async fn transaction<'c>(&mut self, db: &'c mut Object) -> Result<Transaction<'c>> {
+        self.staged.clear();
+        let tx = shared::hold(db, shared::LOG).await?;
+        self.state.catch_up(&*tx).await?;
+        Ok(tx)
+    }
+
+    /// Call [`Writer::transaction`] for `tx`: without its lock two instances could write the
+    /// same line number, which the database refuses.
     pub async fn record(&mut self, tx: &Transaction<'_>, draft: Draft) -> Result<Entry> {
         let seq = self.state.tree.len() + self.staged.len() as u64;
         let mut entry = Entry {
@@ -189,7 +222,13 @@ impl Writer<'_> {
         }
         self.state.stale = false;
         if let Some(path) = &self.ledger.anchor {
-            let temporary = path.with_extension("new");
+            let newer = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|note| Checkpoint::open(&note, &self.ledger.signer.verifier()).ok());
+            if newer.is_some_and(|c| c.size > self.state.tree.len()) {
+                return Ok(());
+            }
+            let temporary = path.with_extension(format!("new.{}", std::process::id()));
             std::fs::write(&temporary, self.checkpoint())
                 .and_then(|()| std::fs::rename(&temporary, path))
                 .map_err(|e| Error::Internal(anyhow::anyhow!("save the checkpoint: {e}")))?;

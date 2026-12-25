@@ -101,7 +101,7 @@ async fn set_hold(
     };
     let mut db = app.db.get().await?;
     let mut log = app.ledger.writer(&db).await?;
-    let tx = db.transaction().await?;
+    let tx = log.transaction(&mut db).await?;
     let value = on.then_some(&reason);
     let was = if on { "IS NULL" } else { "IS NOT NULL" };
     let changed = tx
@@ -157,7 +157,7 @@ pub async fn set_retention(
     };
     let mut db = app.db.get().await?;
     let mut log = app.ledger.writer(&db).await?;
-    let tx = db.transaction().await?;
+    let tx = log.transaction(&mut db).await?;
     let changed = tx
         .execute(
             "UPDATE items SET retain_until = $2 WHERE id = $1 AND deleted_at IS NULL",
@@ -216,7 +216,7 @@ pub async fn delete(
     let reason = r.checked()?;
     let mut db = app.db.get().await?;
     let mut log = app.ledger.writer(&db).await?;
-    let tx = db.transaction().await?;
+    let tx = log.transaction(&mut db).await?;
     // Read again under the write lock: a hold set a moment ago must win.
     let row = tx
         .query_one(

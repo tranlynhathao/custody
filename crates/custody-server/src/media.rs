@@ -118,11 +118,16 @@ impl App {
         if busy.is_some() {
             return Err(Error::Conflict("this is already being done"));
         }
-        db.execute(
-            "INSERT INTO jobs (id, item_id, kind, actor, status, created_at) VALUES ($1, $2, $3, $4, 'queued', $5)",
-            &[&id, &item, &kind.name(), &who, &now()],
-        )
-        .await?;
+        let queued = db
+            .execute(
+                "INSERT INTO jobs (id, item_id, kind, actor, status, created_at, instance) VALUES ($1, $2, $3, $4, 'queued', $5, $6) \
+                 ON CONFLICT DO NOTHING",
+                &[&id, &item, &kind.name(), &who, &now(), &self.instance],
+            )
+            .await?;
+        if queued == 0 {
+            return Err(Error::Conflict("this is already being done"));
+        }
         let (app, job, item, who) = (self.clone(), id.clone(), item.to_string(), who.to_string());
         tokio::spawn(async move {
             let Ok(_turn) = app.media.acquire().await else {
@@ -205,7 +210,7 @@ impl App {
         };
         let mut db = self.db.get().await?;
         let mut log = self.ledger.writer(&db).await?;
-        let tx = db.transaction().await?;
+        let tx = log.transaction(&mut db).await?;
         // Deleted while the preview was being made: it must not outlive the file.
         if tx
             .query_opt(
@@ -306,7 +311,7 @@ impl App {
 
         let mut db = self.db.get().await?;
         let mut log = self.ledger.writer(&db).await?;
-        let tx = db.transaction().await?;
+        let tx = log.transaction(&mut db).await?;
         // Access may have been taken away while the video was rendered.
         let row = tx
             .query_opt(
@@ -467,7 +472,7 @@ pub async fn save_regions(
     let sha256 = hex::encode(Sha256::digest(text.as_bytes()));
     let mut db = app.db.get().await?;
     let mut log = app.ledger.writer(&db).await?;
-    let tx = db.transaction().await?;
+    let tx = log.transaction(&mut db).await?;
     tx.execute("INSERT INTO regions (item_id, reviewed) VALUES ($1, $2) ON CONFLICT (item_id) DO UPDATE SET reviewed = $2", &[&id, &text])
         .await?;
     let event = Event::RegionsSaved { sha256 };

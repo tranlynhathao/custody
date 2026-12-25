@@ -163,6 +163,7 @@ async fn serve(args: Serve) -> Result<()> {
         witness_quorum: args.witness_quorum,
     })
     .await?;
+    tokio::spawn(app.clone().keep_house(std::time::Duration::from_secs(10)));
     tokio::spawn(
         app.clone()
             .keep_witnessed(std::time::Duration::from_secs(10)),

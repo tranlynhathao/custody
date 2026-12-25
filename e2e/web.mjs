@@ -236,6 +236,20 @@ test("a stretch of sound picked on the curve is silent in the hidden copy", asyn
   const loudest = (part) => part.reduce((m, s) => Math.max(m, Math.abs(s)), 0);
   assert.ok(loudest(heard.subarray(0, from)) > 2000 && loudest(heard.subarray(to, 4 * 48000)) > 2000);
 
+  // The page at a desk and on a phone, light and dark: nothing scrolls sideways.
+  await page.reload();
+  await page.locator(".wave path").waitFor({ state: "attached" });
+  await page.getByLabel("start of stretch 1 in seconds").waitFor();
+  await page.waitForFunction(() => document.querySelector("video")?.readyState >= 2);
+  for (const [width, height] of [[1440, 1100], [390, 844]]) {
+    for (const colorScheme of ["light", "dark"]) {
+      await page.setViewportSize({ width, height });
+      await page.emulateMedia({ colorScheme });
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${width} px scrolls sideways`);
+      if (process.env.E2E_SCREENSHOTS) await page.screenshot({ path: join(process.env.E2E_SCREENSHOTS, `item-${width}-${colorScheme}.png`), fullPage: true });
+    }
+  }
+
   // Taking the sound out is in the log like every other action.
   const { history } = await (await api(olga, `/api/items/${item}`)).json();
   const kinds = history.map((h) => h.entry.event.type);

@@ -45,7 +45,7 @@ pub async fn open_case(
     }
     let mut db = app.db.get().await?;
     let mut log = app.ledger.writer(&db).await?;
-    let tx = db.transaction().await?;
+    let tx = log.transaction(&mut db).await?;
     let added = tx
         .execute(
             "INSERT INTO cases (id, kind, title) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
@@ -221,7 +221,7 @@ async fn set_member(
     }
     let mut db = app.db.get().await?;
     let mut log = app.ledger.writer(&db).await?;
-    let tx = db.transaction().await?;
+    let tx = log.transaction(&mut db).await?;
     let event = match role {
         Some(role) => {
             tx.execute(
@@ -274,6 +274,8 @@ pub async fn item(
         .await?;
     let db = app.db.get().await?;
     let mut turn = app.witnesses.turn().await;
+    let mut held = app.db.get().await?;
+    let _others = crate::shared::hold(&mut held, crate::shared::WITNESSES).await?;
     let log = app.ledger.writer(&db).await?;
     let size = log.tree().len();
     let rows = db

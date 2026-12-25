@@ -75,3 +75,8 @@ CREATE TABLE IF NOT EXISTS regions (
     found TEXT,
     reviewed TEXT
 );
+
+-- Which instance is doing a job or writing an upload, so that another can tell when it died.
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS instance TEXT;
+ALTER TABLE uploads ADD COLUMN IF NOT EXISTS writer TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS jobs_once ON jobs (item_id, kind) WHERE status IN ('queued', 'running');
