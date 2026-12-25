@@ -175,7 +175,13 @@ def measure(records, tilt):
             tx = (width / 2 + cos * fx + sin * fy) / width
             ty = (height / 2 - sin * fx + cos * fy) / height
             inside = (tx >= 0) & (tx < 1) & (ty >= 0) & (ty < 1)
-            if inside.mean() >= 0.5:
+            if tilt == 0:
+                # Exactly as bench/faces counts, so that the clean row is its row.
+                c0, r0 = max(0, round(x * grid)), max(0, round(y * grid))
+                c1, r1 = min(grid, round((x + w) * grid)), min(grid, round((y + h) * grid))
+                covered = mask[r0:max(r1, r0 + 1), c0:max(c1, c0 + 1)].mean()
+                left.append((round(h * height), covered < 0.8))
+            elif inside.mean() >= 0.5:
                 column = (tx[inside] * grid).astype(int)
                 row = (ty[inside] * grid).astype(int)
                 left.append((round(h * height), mask[row, column].mean() < 0.8))
