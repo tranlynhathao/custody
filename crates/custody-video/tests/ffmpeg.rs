@@ -61,6 +61,7 @@ fn a_hidden_copy_loses_the_detail_and_the_metadata() {
             id: 1,
             on: true,
             keys: vec![Key { t: 0.0, rect }, Key { t: 2.0, rect }],
+            person: false,
         }],
         sound: Vec::new(),
     };

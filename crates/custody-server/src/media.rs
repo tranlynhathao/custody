@@ -16,6 +16,7 @@ use custody_core::entry::{Entry, Event, FileRecord};
 use custody_core::merkle::leaf_hash;
 use custody_video::detect::{self, Detector};
 use custody_video::ffmpeg::{self, Limits};
+use custody_video::person::PersonDetector;
 use custody_video::redact;
 use custody_video::track::Regions;
 use futures::StreamExt;
@@ -249,6 +250,7 @@ impl App {
             redact::find_faces(
                 &source,
                 &Detector::new(detect::THRESHOLD, true)?,
+                Some(&PersonDetector::shipped()?),
                 Limits::default(),
             )
         })

@@ -1,0 +1,29 @@
+# Runs the detectors over the face benchmark. Started by hand, or by pushing a branch named bench-*.
+name: bench
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["bench-*"]
+
+permissions:
+  contents: read
+
+jobs:
+  faces:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: python3 bench/faces/measure.py run --data "$RUNNER_TEMP/faces"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: detections
+          path: ${{ runner.temp }}/faces/detections.jsonl
+      - run: pip install numpy==2.* && python3 bench/faces/measure.py report --data "$RUNNER_TEMP/faces"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: results
+          path: |
+            bench/faces/results.md
+            bench/faces/faces.csv

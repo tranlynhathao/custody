@@ -372,7 +372,7 @@ function editor(itemId, video, state, canEdit) {
     layer.replaceChildren(...regions.tracks.map((track) => {
       const rect = boxAt(track, t);
       if (!rect) return null;
-      const node = el("div", { class: `box${track.on ? "" : " off"}${track.id === selected ? " selected" : ""}`, "data-id": track.id, title: `area ${track.id}` }, canEdit && el("i"));
+      const node = el("div", { class: `box${track.on ? "" : " off"}${track.id === selected ? " selected" : ""}`, "data-id": track.id, title: `${track.person ? "head" : "area"} ${track.id}` }, canEdit && el("i"));
       // Shown as it will be hidden, with the margin.
       Object.assign(node.style, {
         left: `${100 * clamp(rect.x - rect.w * MARGIN)}%`, top: `${100 * clamp(rect.y - rect.h * MARGIN)}%`,
@@ -395,10 +395,10 @@ function editor(itemId, video, state, canEdit) {
         timeline();
       };
       return el("div", { class: `lane${track.on ? "" : " off"}${track.id === selected ? " selected" : ""}` },
-        el("button", { onclick: pick }, `area ${track.id}`),
+        el("button", { onclick: pick }, `${track.person ? "head" : "area"} ${track.id}`),
         el("div", { class: "track", onclick: pick }, span),
         canEdit && el("button", { onclick: () => { track.on = !track.on; changed(); }, "aria-pressed": String(track.on) }, track.on ? "hide: on" : "hide: off"),
-        canEdit && el("button", { class: "danger", "aria-label": `remove area ${track.id}`, onclick: () => { regions.tracks = regions.tracks.filter((x) => x !== track); changed(); } }, "✕"));
+        canEdit && el("button", { class: "danger", "aria-label": `remove ${track.person ? "head" : "area"} ${track.id}`, onclick: () => { regions.tracks = regions.tracks.filter((x) => x !== track); changed(); } }, "✕"));
     }));
   }
 

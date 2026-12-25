@@ -331,7 +331,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/items/{id}/detect", post(media::detect))
         .route(
             "/api/items/{id}/regions",
-            get(media::regions).put(media::save_regions),
+            get(media::regions)
+                .put(media::save_regions)
+                // The reviewed areas of a long video are larger than the usual limit.
+                .layer(DefaultBodyLimit::max(32 << 20)),
         )
         .route("/api/items/{id}/redactions", post(media::redact))
         .route("/api/items/{id}/preview", get(media::preview))

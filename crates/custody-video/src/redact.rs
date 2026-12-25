@@ -1,8 +1,9 @@
 //! Detection over a whole video, and the hidden copy made from the reviewed areas.
 
-use crate::detect::{Detector, Image};
+use crate::detect::{Detector, Face, Image};
 use crate::ffmpeg::{probe, samples, Audio, Encoder, Frames, Limits, Sound};
-use crate::track::{Regions, Span, Tracker};
+use crate::person::{self, PersonDetector};
+use crate::track::{around, join, Body, Regions, Seen, Span};
 use crate::Rect;
 use anyhow::{ensure, Result};
 use std::io::Write;
@@ -22,12 +23,66 @@ fn fit(width: u32, height: u32, max: u32) -> (u32, u32) {
     (even(width), even(height))
 }
 
-pub fn find_faces(source: &Path, detector: &Detector, limits: Limits) -> Result<Regions> {
+/// What one frame shows. With a person detector, the face detector also looks again, closer, at
+/// the upper part of each person.
+fn look(detector: &Detector, people: Option<&PersonDetector>, image: Image) -> Result<Seen> {
+    let mut faces = detector.detect(image)?;
+    let mut bodies = Vec::new();
+    if let Some(people) = people {
+        let found = people.detect(image)?;
+        for person in found
+            .iter()
+            .filter(|p| p.score >= person::LOOK_CLOSER)
+            .take(30)
+        {
+            let upper = Rect {
+                h: person.rect.h * 0.5,
+                ..person.rect
+            };
+            faces.extend(detector.detect_in(image, upper)?);
+        }
+        bodies = found
+            .iter()
+            .map(|p| Body {
+                rect: p.rect,
+                head: person::head(p.rect, image.width, image.height),
+            })
+            .filter(|b| b.head.is_valid())
+            .collect();
+    }
+    Ok(Seen {
+        t: 0.0,
+        faces: merged(faces),
+        people: bodies,
+    })
+}
+
+/// One box for each face that was found more than once: the box around all the finds, so that
+/// nothing any of them would hide is left out.
+fn merged(mut faces: Vec<Face>) -> Vec<Rect> {
+    faces.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let mut kept: Vec<Rect> = Vec::new();
+    for face in faces {
+        match kept.iter_mut().find(|k| k.iou(&face.rect) > 0.3) {
+            Some(k) => *k = around(*k, face.rect),
+            None => kept.push(face.rect),
+        }
+    }
+    kept
+}
+
+/// Searches a whole video for what to hide.
+pub fn find_faces(
+    source: &Path,
+    detector: &Detector,
+    people: Option<&PersonDetector>,
+    limits: Limits,
+) -> Result<Regions> {
     let info = probe(source)?;
     let fps = info.fps.min(DETECT_FPS);
     let (width, height) = fit(info.width, info.height, 1280);
     let mut frames = Frames::open(source, width, height, fps, limits)?;
-    let mut tracker = Tracker::default();
+    let mut seen = Vec::new();
     let mut frame = Vec::new();
     let mut n = 0u32;
     while frames.next_into(&mut frame)? {
@@ -36,11 +91,13 @@ pub fn find_faces(source: &Path, detector: &Detector, limits: Limits) -> Result<
             width: width as usize,
             height: height as usize,
         };
-        tracker.push((f64::from(n) / fps) as f32, &detector.detect(image)?);
+        let mut found = look(detector, people, image)?;
+        found.t = (f64::from(n) / fps) as f32;
+        seen.push(found);
         n += 1;
     }
     frames.finish()?;
-    Ok(tracker.finish())
+    Ok(join(&seen))
 }
 
 /// Replaces the area with a few blocks of its average colour.
