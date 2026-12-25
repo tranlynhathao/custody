@@ -8,6 +8,7 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M2 8h12M8 8V3M3 13V8m10 5V8' stroke='%23127a5f' stroke-width='1.6' fill='none'/%3E%3Ccircle cx='8' cy='3' r='2.4' fill='%23127a5f'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="demo.css">
 <script type="module" src="demo.js"></script>
+<script type="module" src="camera.js"></script>
 </head>
 <body>
 <div class="tape" aria-hidden="true"></div>
@@ -52,5 +53,16 @@
     <p class="fine">The people in the video are computer-generated (<a href="footage/SOURCE.md">source</a>), the voice is synthetic and the address is made up. The copy was made from the detectors' areas with no corrections, so it shows their mistakes too; in the application a person reviews the areas first.</p>
   </section>
 </main>
+<section class="camera" id="camera" aria-labelledby="camera-title" hidden>
+  <h2 id="camera-title">Signed while it was filmed</h2>
+  <p>A program standing in for a body camera signed each second as it recorded: the hash of that second and of the link before it, with a key of its own. Alter a second afterwards, here or by clicking its picture.</p>
+  <ol id="seconds"></ol>
+  <div class="verdict" id="camera-verdict" role="status" aria-live="polite">
+    <strong id="camera-word">Checking…</strong>
+    <span id="camera-why"></span>
+  </div>
+  <div class="cheats" id="camera-attacks"></div>
+  <p class="fine">The camera's key is a file on that computer; a real camera would keep it in a chip. The pictures are one frame of each second, shown to tell them apart, and are not checked.</p>
+</section>
 </body>
 </html>
