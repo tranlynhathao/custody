@@ -10,7 +10,7 @@ use custody_core::note::VerifierKey;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -92,6 +92,7 @@ fn writer(
     token: String,
     name: String,
     stop: Arc<AtomicBool>,
+    count: Arc<AtomicUsize>,
 ) -> tokio::task::JoinHandle<Vec<String>> {
     tokio::spawn(async move {
         let mut done = Vec::new();
@@ -101,9 +102,23 @@ fn writer(
                 break;
             }
             done.push(user);
+            count.fetch_add(1, Ordering::Relaxed);
         }
         done
     })
+}
+
+/// Waits for the writers to have made so many writes, however fast the machine is.
+async fn until(count: &AtomicUsize, at_least: usize) {
+    let started = Instant::now();
+    while count.load(Ordering::Relaxed) < at_least {
+        let made = count.load(Ordering::Relaxed);
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "only {made} of {at_least} writes"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 async fn log_of(url: &str, token: &str) -> Bundle {
@@ -239,6 +254,7 @@ async fn killing_one_of_two_instances_mid_write_leaves_one_unbroken_log() {
     for round in 0..4 {
         let victim = start(&database_url, &data).await;
         let stop = Arc::new(AtomicBool::new(false));
+        let count = Arc::new(AtomicUsize::new(0));
         let writers: Vec<_> = (0..6)
             .map(|n| {
                 let url = if n % 2 == 0 {
@@ -251,20 +267,18 @@ async fn killing_one_of_two_instances_mid_write_leaves_one_unbroken_log() {
                     sam.clone(),
                     format!("r{round}w{n}"),
                     stop.clone(),
+                    count.clone(),
                 )
             })
             .collect();
-        tokio::time::sleep(Duration::from_millis(300 + 170 * round)).await;
+        // Killed while all six write, at another point each round; then the survivor goes on.
+        until(&count, 8 + 5 * round).await;
         victim.kill();
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        until(&count, count.load(Ordering::Relaxed) + 10).await;
         stop.store(true, Ordering::Relaxed);
-        let mut written = 0;
         for w in writers {
-            let users = w.await.unwrap();
-            written += users.len();
-            done.extend(users);
+            done.extend(w.await.unwrap());
         }
-        assert!(written > 10, "round {round}: only {written} writes");
         let log = log_of(&survivor.url, &audrey).await;
         sound(&log, &key, &checkpoint);
         checkpoint = log.checkpoint.clone();
