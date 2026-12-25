@@ -13,7 +13,7 @@ use axum::http::{header, HeaderMap, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use custody_core::content::CHUNK_SIZE;
-use custody_core::entry::{Event, FileRecord};
+use custody_core::entry::{Capture, Event, FileRecord};
 use custody_core::merkle::{leaf_hash, Hash};
 use futures::StreamExt;
 use std::collections::HashMap;
@@ -123,7 +123,9 @@ async fn find(app: &App, id: &str, who: &Principal) -> Result<Upload> {
     let db = app.db.get().await?;
     let row = db
         .query_opt(
-            "SELECT case_id, length, received, done FROM uploads WHERE id = $1 AND actor = $2",
+            // A recording takes only what its camera signed, not bytes sent the tus way.
+            "SELECT case_id, length, received, done FROM uploads WHERE id = $1 AND actor = $2 \
+             AND NOT EXISTS (SELECT 1 FROM recordings WHERE upload_id = uploads.id)",
             &[&id, &who.user],
         )
         .await?
@@ -287,16 +289,37 @@ impl App {
     }
 
     /// Turns a complete upload into an item and records that it was received.
-    async fn finish_upload(self: &Arc<Self>, id: &str) -> Result<()> {
+    pub(crate) async fn finish_upload(self: &Arc<Self>, id: &str) -> Result<()> {
         let mut db = self.db.get().await?;
         let mut log = self.ledger.writer(&db).await?;
         let tx = log.transaction(&mut db).await?;
+        // The length of a recording is not known until it ends.
+        tx.execute(
+            "UPDATE uploads SET length = received WHERE id = $1 AND EXISTS (SELECT 1 FROM recordings WHERE upload_id = $1)",
+            &[&id],
+        )
+        .await?;
         let row = tx
             .query_one("SELECT case_id, actor, name, media_type, length FROM uploads WHERE id = $1 AND NOT done", &[&id])
             .await?;
         let (case, actor, name, media_type): (String, String, String, String) =
             (row.get(0), row.get(1), row.get(2), row.get(3));
         let size = row.get::<_, i64>(4) as u64;
+        let capture = tx
+            .query_opt(
+                "SELECT camera, head, links, closed FROM recordings WHERE upload_id = $1",
+                &[&id],
+            )
+            .await?
+            .map(|r| {
+                let closed: bool = r.get(3);
+                Capture {
+                    camera: r.get(0),
+                    head: r.get(1),
+                    seconds: (r.get::<_, i64>(2) - i64::from(closed)) as u32,
+                    closed,
+                }
+            });
         let hashes: Vec<Hash> = self.chunk_hashes(&*tx, id).await?;
         if hashes.len() as u64 != size.div_ceil(CHUNK) {
             return Err(Error::Integrity(format!(
@@ -331,7 +354,7 @@ impl App {
             policy: kind,
             until: retain_until,
         };
-        for event in [Event::Received { file }, retention] {
+        for event in [Event::Received { file, capture }, retention] {
             let draft = Draft {
                 actor: actor.clone(),
                 case: case.clone(),

@@ -1,6 +1,9 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use custody_core::bundle::{chunk_sizes, valid_id, verify, Bundle, Options, Report, Status};
+use custody_core::bundle::{
+    chunk_sizes, piece_sizes, valid_id, verify, Bundle, Options, Report, Status,
+};
+use custody_core::camera::Pieces;
 use custody_core::content::{ContentDigest, ContentHasher, CHUNK_SIZE};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -30,6 +33,9 @@ enum Command {
         /// Require this many of the witnesses instead of every one.
         #[arg(long, requires = "witness")]
         quorum: Option<usize>,
+        /// Verifier key of a camera you trust (the key or a file with it). Repeat for several.
+        #[arg(long)]
+        camera: Vec<String>,
         /// A checkpoint saved earlier: the bundle's log must extend it.
         #[arg(long)]
         seen: Option<PathBuf>,
@@ -64,6 +70,19 @@ fn hash_file(path: &Path, chunk_size: u32) -> Result<ContentDigest> {
             return Ok(hasher.finish());
         }
         hasher.update(&buf[..n]);
+    }
+}
+
+fn hash_pieces(path: &Path, sizes: &[u64]) -> Result<Vec<String>> {
+    let mut pieces = Pieces::new(sizes);
+    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut buf = vec![0; 1 << 16];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Ok(pieces.finish());
+        }
+        pieces.update(&buf[..n]);
     }
 }
 
@@ -143,6 +162,7 @@ fn run(cli: Cli) -> Result<bool> {
             key,
             witness,
             quorum,
+            camera,
             seen,
             save_checkpoint,
             json,
@@ -160,6 +180,20 @@ fn run(cli: Cli) -> Result<bool> {
                 .transpose()
                 .context("earlier checkpoint")?;
             let contents = hash_contents(&dir, &chunk_sizes(&bundle))?;
+            let cameras = camera
+                .iter()
+                .map(|k| key_or_file(k))
+                .collect::<Result<Vec<_>>>()?;
+            // Only files whose names passed the check of content/ are opened again.
+            let mut pieces = BTreeMap::new();
+            for (item, sizes) in piece_sizes(&bundle) {
+                if contents.contains_key(&item) {
+                    pieces.insert(
+                        item.clone(),
+                        hash_pieces(&dir.join("content").join(&item), &sizes)?,
+                    );
+                }
+            }
             let report = verify(
                 &bundle,
                 &contents,
@@ -168,6 +202,8 @@ fn run(cli: Cli) -> Result<bool> {
                     seen_checkpoint: seen.as_deref(),
                     witnesses: &witnesses,
                     quorum,
+                    cameras: &cameras,
+                    pieces: Some(&pieces),
                 },
             );
             if json {

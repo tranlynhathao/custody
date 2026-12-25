@@ -8,6 +8,7 @@ pub mod keeping;
 pub mod ledger;
 pub mod media;
 pub mod policy;
+pub mod recording;
 pub mod retention;
 pub mod shared;
 pub mod store;
@@ -51,6 +52,8 @@ pub struct Config {
     pub witnesses: Vec<(String, String)>,
     /// How many of them must have signed what is exported; all when absent.
     pub witness_quorum: Option<usize>,
+    /// Verifier keys of the cameras whose signed recordings are accepted.
+    pub cameras: Vec<String>,
 }
 
 pub struct App {
@@ -61,6 +64,7 @@ pub struct App {
     pub retention: Retention,
     pub max_upload: u64,
     pub witnesses: Witnesses,
+    pub cameras: Vec<String>,
     uploading: Mutex<HashSet<String>>,
     /// The name of this process among those sharing the database.
     pub instance: String,
@@ -126,6 +130,7 @@ impl App {
             retention: config.retention,
             max_upload: config.max_upload,
             witnesses: Witnesses::new(&config.witnesses, config.witness_quorum)?,
+            cameras: config.cameras,
             uploading: Mutex::default(),
             media: tokio::sync::Semaphore::new(1),
         });
@@ -313,7 +318,7 @@ impl App {
         let recorded = row
             .and_then(|r| custody_core::entry::Entry::decode(r.get(0)))
             .and_then(|e| match e.event {
-                Event::Received { file } | Event::Derived { file, .. } => Some(file.root),
+                Event::Received { file, .. } | Event::Derived { file, .. } => Some(file.root),
                 _ => None,
             })
             .ok_or_else(|| Error::Integrity(format!("the log has no record of {item}")))?;
@@ -363,6 +368,16 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/items/{id}/thumbnail", get(media::thumbnail))
         .route("/api/items/{id}/waveform", get(media::waveform))
         .route("/api/items/{id}/content", get(api::content))
+        .route(
+            "/api/cases/{case}/recordings/{recording}/{seq}",
+            // The size of one second is bounded where it is read, after access is checked.
+            put(recording::second).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/api/recordings/{recording}", get(recording::state))
+        .route(
+            "/api/recordings/{recording}/finish",
+            post(recording::finish),
+        )
         .route("/api/log/checkpoint", get(export::checkpoint))
         .route("/api/log/consistency", get(export::consistency))
         .route("/api/log/bundle", get(export::full_log))

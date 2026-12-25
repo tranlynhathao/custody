@@ -1,5 +1,6 @@
 //! A bundle is everything needed to check some items without the service.
 
+use crate::camera::Chain;
 use crate::content::ContentDigest;
 use crate::entry::{Entry, Event, FileRecord};
 use crate::merkle::{leaf_hash, verify_consistency, verify_inclusion, Hash, Tree};
@@ -49,6 +50,9 @@ pub struct BundleItem {
     pub item: String,
     /// `content/<item>`, or absent when the file is not part of the bundle.
     pub path: Option<String>,
+    /// The links a camera signed, one for each second of the file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -147,6 +151,11 @@ pub struct Options<'a> {
     pub witnesses: &'a [String],
     /// How many of the witnesses must have cosigned.
     pub quorum: Option<usize>,
+    /// Verifier keys of the cameras that are trusted to have recorded.
+    pub cameras: &'a [String],
+    /// For each recording whose file is in the bundle, the hash of every piece its links name:
+    /// see [`piece_sizes`] and [`crate::camera::Pieces`].
+    pub pieces: Option<&'a BTreeMap<String, Vec<String>>>,
 }
 
 /// `contents` holds the digest of every file found in the bundle, by item, computed with the
@@ -205,7 +214,144 @@ pub fn verify(
     }
     check_scope(bundle, &checkpoint, &histories, &mut report);
     check_contents(bundle, &histories, contents, &mut report);
+    check_recordings(bundle, &histories, contents, options, &mut report);
     report
+}
+
+/// A file recorded with signatures must be, second for second, what the camera signed: the
+/// service that received it cannot swap, drop or add footage and still pass.
+fn check_recordings(
+    bundle: &Bundle,
+    histories: &Histories,
+    contents: &BTreeMap<String, ContentDigest>,
+    options: &Options,
+    report: &mut Report,
+) {
+    for item in &bundle.items {
+        let capture = histories.get(&item.item).and_then(|h| {
+            h.iter().find_map(|(e, _)| match &e.event {
+                Event::Received { capture, .. } => capture.as_ref(),
+                _ => None,
+            })
+        });
+        let Some(capture) = capture else {
+            if !item.links.is_empty() {
+                report.add(
+                    Status::Fail,
+                    "recording.chain",
+                    format!(
+                        "{} carries camera links the log knows nothing of",
+                        item.item
+                    ),
+                );
+            }
+            continue;
+        };
+        let Ok(camera) = VerifierKey::parse(&capture.camera) else {
+            report.add(
+                Status::Fail,
+                "recording.camera",
+                "the log names a malformed camera key",
+            );
+            continue;
+        };
+        if options.cameras.is_empty() {
+            report.add(
+                Status::Note,
+                "recording.camera",
+                format!(
+                    "signed by {}, the key the service recorded: give the camera's key to check it",
+                    camera.name()
+                ),
+            );
+        } else {
+            report.check(
+                options.cameras.iter().any(|k| k.trim() == capture.camera),
+                "recording.camera",
+                format!("signed by {}, a camera you name", camera.name()),
+                format!("signed by {}, which is none of your cameras", camera.name()),
+            );
+        }
+        let mut chain = Chain::default();
+        let mut hashes = Vec::new();
+        let broken = item.links.iter().enumerate().find_map(|(second, note)| {
+            match chain.push(note, &camera) {
+                Ok(link) => {
+                    hashes.push(link.sha256);
+                    None
+                }
+                Err(why) => Some(format!("link {second} of {} {why}", item.item)),
+            }
+        });
+        if let Some(why) = broken {
+            report.add(Status::Fail, "recording.chain", why);
+            continue;
+        }
+        if chain.head != capture.head
+            || chain.seconds() != capture.seconds
+            || chain.closed != capture.closed
+        {
+            report.add(
+                Status::Fail,
+                "recording.chain",
+                format!(
+                    "{} has {} signed seconds, not the {} the service received",
+                    item.item,
+                    chain.seconds(),
+                    capture.seconds
+                ),
+            );
+            continue;
+        }
+        report.add(
+            Status::Pass,
+            "recording.chain",
+            format!("{} seconds, each signed and in order", chain.seconds()),
+        );
+        if !chain.closed {
+            report.add(
+                Status::Note,
+                "recording.closed",
+                format!(
+                    "the camera never closed it: {} seconds are proven, what followed is unknown",
+                    chain.seconds()
+                ),
+            );
+        }
+        if let Some(content) = contents.get(&item.item) {
+            let same = content.size == chain.bytes
+                && options.pieces.and_then(|p| p.get(&item.item)) == Some(&hashes);
+            report.check(
+                same,
+                "recording.footage",
+                "the file is, second for second, what the camera signed",
+                "the file is not what the camera signed",
+            );
+        }
+    }
+}
+
+/// The size of each signed piece of each recording, as its links state it, unchecked.
+pub fn piece_sizes(bundle: &Bundle) -> BTreeMap<String, Vec<u64>> {
+    #[derive(Deserialize)]
+    struct Size {
+        size: u64,
+    }
+    let size = |note: &String| {
+        let line = note.lines().nth(1)?;
+        Some(serde_json::from_str::<Size>(line).ok()?.size)
+    };
+    bundle
+        .items
+        .iter()
+        .filter(|i| !i.links.is_empty())
+        .map(|i| {
+            (
+                i.item.clone(),
+                i.links.iter().map(|n| size(n).unwrap_or(0)).collect(),
+            )
+        })
+        .collect()
 }
 
 type Histories = BTreeMap<String, Vec<(Entry, Hash)>>;
@@ -603,7 +749,7 @@ fn check_scope(
 
 fn file_record(history: &[(Entry, Hash)]) -> Option<&FileRecord> {
     history.iter().find_map(|(e, _)| match &e.event {
-        Event::Received { file } | Event::Derived { file, .. } => Some(file),
+        Event::Received { file, .. } | Event::Derived { file, .. } => Some(file),
         _ => None,
     })
 }
@@ -614,7 +760,7 @@ pub fn chunk_sizes(bundle: &Bundle) -> BTreeMap<String, u32> {
     for e in &bundle.entries {
         if let Some(Entry {
             item: Some(item),
-            event: Event::Received { file } | Event::Derived { file, .. },
+            event: Event::Received { file, .. } | Event::Derived { file, .. },
             ..
         }) = Entry::decode(&e.data)
         {

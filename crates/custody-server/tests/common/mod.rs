@@ -7,7 +7,8 @@ use axum::body::{Body, Bytes};
 use axum::http::{Request, StatusCode};
 use axum::Router;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use custody_core::bundle::{chunk_sizes, verify, Bundle, Options, Report};
+use custody_core::bundle::{chunk_sizes, piece_sizes, verify, Bundle, Options, Report};
+use custody_core::camera::Pieces;
 use custody_core::content::digest;
 use custody_core::note::NoteSigner;
 use custody_server::auth::{Auth, DevIssuer};
@@ -53,6 +54,7 @@ pub fn config(database_url: &str, store: Arc<InMemory>, anchor: PathBuf) -> Conf
         max_upload: 64 << 20,
         witnesses: Vec::new(),
         witness_quorum: None,
+        cameras: Vec::new(),
     }
 }
 
@@ -266,18 +268,36 @@ pub fn unpack(tar: &[u8]) -> (Bundle, BTreeMap<String, Vec<u8>>) {
 
 /// What `custody verify` would say, with the log key pinned.
 pub fn check(bundle: &Bundle, files: &BTreeMap<String, Vec<u8>>, seen: Option<&str>) -> Report {
+    check_by(&signer().verifier().encode(), bundle, files, seen)
+}
+
+/// The same for a service with another log key.
+pub fn check_by(
+    key: &str,
+    bundle: &Bundle,
+    files: &BTreeMap<String, Vec<u8>>,
+    seen: Option<&str>,
+) -> Report {
     let sizes = chunk_sizes(bundle);
     let contents = files
         .iter()
         .map(|(id, data)| (id.clone(), digest(data, sizes[id]).unwrap()))
         .collect();
-    let key = signer().verifier().encode();
+    let pieces = piece_sizes(bundle)
+        .into_iter()
+        .filter_map(|(id, sizes)| {
+            let mut pieces = Pieces::new(&sizes);
+            pieces.update(files.get(&id)?);
+            Some((id, pieces.finish()))
+        })
+        .collect();
     verify(
         bundle,
         &contents,
         &Options {
-            pinned_key: Some(&key),
+            pinned_key: Some(key),
             seen_checkpoint: seen,
+            pieces: Some(&pieces),
             ..Default::default()
         },
     )
