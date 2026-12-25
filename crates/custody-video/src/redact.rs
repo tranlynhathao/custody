@@ -4,7 +4,7 @@ use crate::detect::{Detector, Image};
 use crate::ffmpeg::{probe, samples, Audio, Encoder, Frames, Limits, Sound};
 use crate::track::{Regions, Span, Tracker};
 use crate::Rect;
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use std::io::Write;
 use std::path::Path;
 
@@ -104,6 +104,11 @@ pub fn silence(piece: &mut [i16], first: u64, audio: Audio, spans: &[Span]) {
 /// Writes a copy of `source` with every switched-on area hidden and every span of sound taken out.
 pub fn render(source: &Path, target: &Path, regions: &Regions, limits: Limits) -> Result<()> {
     let info = probe(source)?;
+    // Refused rather than copied: a stretch that was to be taken out must never get through.
+    ensure!(
+        regions.sound.is_empty() || info.audio.is_some() || !info.has_sound,
+        "the sound track of this file cannot be edited, so no copy was made"
+    );
     let (width, height) = fit(info.width, info.height, u32::MAX);
     let mut frames = Frames::open(source, width, height, info.fps, limits)?;
     // Named after the target, so it lies in the folder this run may write to.
@@ -152,6 +157,10 @@ pub fn render(source: &Path, target: &Path, regions: &Regions, limits: Limits) -
 /// is no sound. For the timeline on which a person picks what to take out.
 pub fn peaks(source: &Path, buckets: usize, limits: Limits) -> Result<(f64, Vec<f32>)> {
     let info = probe(source)?;
+    ensure!(
+        info.audio.is_some() || !info.has_sound,
+        "the sound track of this file cannot be edited"
+    );
     let mut peaks = Vec::new();
     if info.audio.is_none() {
         return Ok((info.seconds, peaks));

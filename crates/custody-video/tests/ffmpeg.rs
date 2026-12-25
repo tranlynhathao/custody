@@ -213,3 +213,35 @@ fn every_sample_of_a_taken_out_stretch_is_replaced_and_no_other() {
         "{loud:?}"
     );
 }
+
+#[test]
+fn sound_that_cannot_be_edited_is_never_copied_past_a_requested_cut() {
+    let dir = work("unusable");
+    let (source, target) = (dir.join("in.mov"), dir.join("out.mp4"));
+    // A sample rate no player offers, so the program does not take the track on.
+    let status = Command::new("ffmpeg")
+        .args(["-loglevel", "error", "-f", "lavfi", "-i"])
+        .arg("testsrc=size=320x240:rate=10:duration=1")
+        .args(["-f", "lavfi", "-i", "sine=sample_rate=384000:duration=1"])
+        .args(["-c:a", "pcm_s16le", "-pix_fmt", "yuv420p", "-y"])
+        .arg(&source)
+        .status()
+        .expect("ffmpeg is installed");
+    assert!(status.success());
+    let info = probe(&source).unwrap();
+    assert!(info.has_sound && info.audio.is_none());
+    let regions = Regions {
+        tracks: Vec::new(),
+        sound: vec![Span {
+            from: 0.2,
+            to: 0.8,
+            beep: false,
+        }],
+    };
+    let refused = render(&source, &target, &regions, Limits::default()).unwrap_err();
+    assert!(
+        refused.to_string().contains("cannot be edited"),
+        "{refused}"
+    );
+    assert!(!target.exists());
+}

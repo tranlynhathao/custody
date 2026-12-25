@@ -196,7 +196,9 @@ pub struct Info {
     pub height: u32,
     pub fps: f64,
     pub seconds: f64,
-    /// The first sound track, if there is one.
+    /// Whether there is a sound track at all.
+    pub has_sound: bool,
+    /// The first sound track, if this program can edit it.
     pub audio: Option<Audio>,
 }
 
@@ -244,6 +246,7 @@ pub fn probe(path: &Path) -> Result<Info> {
             .find(|s| s["codec_type"] == kind)
     };
     let stream = first("video").context("no video stream")?;
+    let has_sound = first("audio").is_some();
     let audio = first("audio").and_then(|s| {
         let rate = s["sample_rate"].as_str()?.parse().ok()?;
         let channels = u16::try_from(s["channels"].as_u64()?).ok()?;
@@ -288,6 +291,7 @@ pub fn probe(path: &Path) -> Result<Info> {
         height,
         fps,
         seconds,
+        has_sound,
         audio,
     })
 }
