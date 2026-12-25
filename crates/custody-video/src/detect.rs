@@ -48,13 +48,19 @@ impl Detector {
     }
 
     pub fn detect(&self, image: Image) -> Result<Vec<Face>> {
+        self.detect_from(image, self.threshold)
+    }
+
+    /// The same with another score from which a face counts.
+    pub fn detect_from(&self, image: Image, threshold: f32) -> Result<Vec<Face>> {
         ensure!(
             image.data.len() == image.width * image.height * 3
                 && image.width > 1
                 && image.height > 1,
             "bad image"
         );
-        let mut faces = self.region(image, 0, 0, image.width, image.height, 1.0)?;
+        let whole = (0, 0, image.width, image.height);
+        let mut faces = self.region(image, whole, 1.0, threshold)?;
         if self.tiled {
             let (w, h) = (image.width * 3 / 5, image.height * 3 / 5);
             for (x, y) in [
@@ -63,7 +69,7 @@ impl Detector {
                 (0, image.height - h),
                 (image.width - w, image.height - h),
             ] {
-                faces.extend(self.region(image, x, y, w, h, 1.0)?);
+                faces.extend(self.region(image, (x, y, w, h), 1.0, threshold)?);
             }
         }
         Ok(suppress(faces, 0.3))
@@ -71,11 +77,16 @@ impl Detector {
 
     /// Looks again at one part of the image, enlarged up to four times.
     pub fn detect_in(&self, image: Image, part: Rect) -> Result<Vec<Face>> {
+        self.detect_in_from(image, part, self.threshold)
+    }
+
+    /// The same with another score from which a face counts.
+    pub fn detect_in_from(&self, image: Image, part: Rect, threshold: f32) -> Result<Vec<Face>> {
         let left = ((part.x * image.width as f32) as usize).min(image.width - 2);
         let top = ((part.y * image.height as f32) as usize).min(image.height - 2);
         let width = ((part.w * image.width as f32) as usize).clamp(2, image.width - left);
         let height = ((part.h * image.height as f32) as usize).clamp(2, image.height - top);
-        let faces = self.region(image, left, top, width, height, 4.0)?;
+        let faces = self.region(image, (left, top, width, height), 4.0, threshold)?;
         Ok(suppress(faces, 0.3))
     }
 
@@ -83,11 +94,9 @@ impl Detector {
     fn region(
         &self,
         image: Image,
-        left: usize,
-        top: usize,
-        width: usize,
-        height: usize,
+        (left, top, width, height): (usize, usize, usize, usize),
         enlarge: f32,
+        threshold: f32,
     ) -> Result<Vec<Face>> {
         let scale = (SIDE as f32 / width.max(height) as f32).min(enlarge);
         let (inner_w, inner_h) = (
@@ -143,7 +152,7 @@ impl Detector {
             let columns = SIDE / stride;
             for (i, (&c, &o)) in cls.iter().zip(obj).enumerate() {
                 let score = (c.clamp(0.0, 1.0) * o.clamp(0.0, 1.0)).sqrt();
-                if score < self.threshold {
+                if score < threshold {
                     continue;
                 }
                 let b = &boxes[i * 4..i * 4 + 4];

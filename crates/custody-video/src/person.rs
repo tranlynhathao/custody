@@ -67,6 +67,11 @@ impl PersonDetector {
     }
 
     pub fn detect(&self, image: Image) -> Result<Vec<Person>> {
+        self.detect_from(image, self.threshold)
+    }
+
+    /// The same with another score from which a person counts.
+    pub fn detect_from(&self, image: Image, threshold: f32) -> Result<Vec<Person>> {
         ensure!(
             image.data.len() == image.width * image.height * 3
                 && image.width > 1
@@ -109,7 +114,7 @@ impl PersonDetector {
             let columns = side / stride;
             for (i, row) in rows.by_ref().take(columns * columns).enumerate() {
                 let score = row[4] * row[5];
-                if score < self.threshold {
+                if score < threshold {
                     continue;
                 }
                 let s = stride as f32;
