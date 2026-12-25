@@ -67,10 +67,10 @@ fn moved(a: &[u8], b: &[u8]) -> bool {
 
 /// The score from which a screen is hidden, and from which a vehicle is searched for its plate.
 /// Both from the measurement in `bench/things`.
-const SCREEN: f32 = 0.05;
+const SCREEN: f32 = 0.02;
 const VEHICLE: f32 = 0.2;
-const PLATE: f32 = 0.2;
-const WRITING: f32 = 0.5;
+const PLATE: f32 = 0.5;
+const WRITING: f32 = 0.7;
 /// The longer side, in pixels, to which a vehicle is scaled for each of the two searches.
 const PLATE_SIDE: usize = 640;
 const WRITING_SIDE: usize = 640;
