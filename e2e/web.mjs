@@ -267,6 +267,15 @@ test("heads are found, and a stretch of sound picked on the curve is silent in t
     }
   }
 
+  // Screens and number plates are looked for when they are asked for.
+  await page.getByLabel("and screens").check();
+  await page.getByLabel("and number plates").check();
+  const detections = async () => (await (await api(olga, `/api/items/${item}/jobs`)).json()).filter((j) => j.kind === "detect" && j.status === "done").length;
+  const asked = page.waitForRequest((r) => r.url().endsWith(`/api/items/${item}/detect?screens=true&plates=true`));
+  await page.getByRole("button", { name: "Find faces" }).click();
+  await asked;
+  await until("the second detect job", async () => (await detections()) === 2);
+
   // Taking the sound out is in the log like every other action.
   const { history } = await (await api(olga, `/api/items/${item}`)).json();
   const kinds = history.map((h) => h.entry.event.type);
