@@ -148,7 +148,7 @@ mod linux {
 
     fn filters() -> io::Result<[BpfProgram; 2]> {
         let filter = SeccompFilter::new(
-            REFUSED.iter().map(|&n| (n as i64, Vec::new())).collect(),
+            REFUSED.iter().map(|&n| (n, Vec::new())).collect(),
             SeccompAction::Allow,
             SeccompAction::Errno(libc::EPERM as u32),
             TargetArch::try_from(std::env::consts::ARCH).map_err(other)?,

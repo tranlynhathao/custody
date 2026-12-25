@@ -98,8 +98,9 @@ test("an upload carries on where it was after the page is reloaded", async () =>
   await page.getByLabel("file to upload").setInputFiles(file);
   await page.getByRole("button", { name: "Upload", exact: true }).click();
   await interrupted;
-  await page.unroute("**/uploads/*");
+  // Reload while the request is still held: removing the route first would let it through.
   await page.reload();
+  await page.unroute("**/uploads/*");
   await page.getByText(/long recording\.bin: 4\d % had arrived/).waitFor();
 
   const offsets = [];
