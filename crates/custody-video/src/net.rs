@@ -30,10 +30,15 @@ impl Net {
         if let Some(plan) = plans.get(&(width, height)) {
             return Ok(plan.clone());
         }
-        // The shapes written in the file are those of the input it was exported with.
-        let plan = tract_onnx::onnx()
-            .with_ignore_output_shapes(true)
-            .model_for_read(&mut &self.weights[..])?
+        // The shapes written in the file, for the output and for the steps between, are those of
+        // the input it was exported with: left in, no other shape can be planned.
+        let onnx = tract_onnx::onnx().with_ignore_output_shapes(true);
+        let mut proto = onnx.proto_model_for_read(&mut &self.weights[..])?;
+        if let Some(graph) = proto.graph.as_mut() {
+            graph.value_info.clear();
+        }
+        let plan = onnx
+            .model_for_proto_model(&proto)?
             .with_input_fact(0, f32::fact([1, 3, height, width]).into())?
             .into_optimized()?
             .into_runnable()?;
