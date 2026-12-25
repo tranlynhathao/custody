@@ -153,9 +153,12 @@ const EVENTS = {
   hold_released: { reason: str },
   deleted: { reason: str, root: str },
 };
+// What a camera signed goes with a file that was received, and with nothing else.
+const CAPTURE = { camera: str, head: str, seconds: uint, closed: (v) => typeof v === "boolean" };
+const eventShape = (e) => ({ type: str, ...EVENTS[e.type], ...(e.type === "received" && "capture" in e ? { capture: CAPTURE } : {}) });
 const ENTRY = {
   v: (v) => v === 1, seq: uint, time: str, actor: str, case: str, item: optional, n: uint, prev: optional,
-  event: (e) => !!e && Object.hasOwn(EVENTS, e.type) && shaped(e, { type: str, ...EVENTS[e.type] }),
+  event: (e) => !!e && Object.hasOwn(EVENTS, e.type) && shaped(e, eventShape(e)),
 };
 
 // The same fields, in the same order, with nothing added: one reading of the signed bytes.
@@ -174,6 +177,61 @@ export function decodeEntry(data) {
   } catch {
     return null;
   }
+}
+
+// ---- What a camera signs while it records ----
+
+const CAMERA = "custody-camera/v1\n";
+const LINK = { recording: str, seq: uint, time_ms: uint, size: uint, sha256: str, prev: optional, last: (v) => typeof v === "boolean" };
+
+/** A link is a note signed by the camera, in one exact encoding. Null for anything else. */
+export async function openLink(note, camera) {
+  try {
+    const { signed, data } = await signatureOf(note, camera, LOG);
+    if (!(await crypto.subtle.verify("Ed25519", camera.key, data, text.encode(signed)))) return null;
+    if (!signed.startsWith(CAMERA) || !signed.endsWith("\n")) return null;
+    const line = signed.slice(CAMERA.length, -1);
+    const link = JSON.parse(line);
+    return shaped(link, LINK) && JSON.stringify(link) === line ? link : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Takes the next link into `chain`, or says why it is not the next one. */
+async function pushLink(chain, note, camera) {
+  const link = await openLink(note, camera);
+  if (!link) return "is not signed by this camera";
+  if (chain.closed) return "comes after the camera closed the recording";
+  const n = chain.hashes.length;
+  if (n > 0 && link.recording !== chain.recording) return "belongs to another recording";
+  if (link.seq !== n) return "is out of order: a second is missing or was moved";
+  if (link.prev !== (n > 0 ? chain.head : null)) return "does not follow the link before it";
+  if (link.last !== (link.size === 0)) return "closes the recording with footage, or is empty without closing it";
+  if (n === 0) chain.recording = link.recording;
+  chain.hashes.push(link.sha256);
+  chain.bytes += link.size;
+  chain.closed = link.last;
+  chain.head = hex(await sha256(text.encode(note)));
+  return null;
+}
+
+/** The hash of each piece of the file that the links name; bytes beyond them go to the last. */
+export async function pieceHashes(data, links) {
+  const hashes = [];
+  let at = 0;
+  for (const [i, note] of links.entries()) {
+    let size = 0;
+    try {
+      size = JSON.parse(note.split("\n")[1]).size || 0;
+    } catch {
+      // A link that cannot be read names nothing; the chain check says so.
+    }
+    const end = i === links.length - 1 ? data.length : Math.min(data.length, at + size);
+    hashes.push(hex(await sha256(data.subarray(at, end))));
+    at = end;
+  }
+  return hashes;
 }
 
 // ---- The bundle ----
@@ -197,7 +255,7 @@ export async function contentRoot(data, chunkSize) {
 const fileRecord = (history) => history?.find(({ e }) => e.event.file)?.e.event.file;
 
 /** `files` is a Map from item id to the bytes found under content/. */
-export async function verify(bundle, files, { pinnedKey, seen, witnesses = [], quorum } = {}) {
+export async function verify(bundle, files, { pinnedKey, seen, witnesses = [], quorum, cameras = [] } = {}) {
   const findings = [];
   const add = (status, check, detail) => findings.push({ status, check, detail });
   const check = (ok, name, pass, fail) => add(ok ? "pass" : "fail", name, ok ? pass : fail);
@@ -416,6 +474,41 @@ export async function verify(bundle, files, { pinnedKey, seen, witnesses = [], q
       const ok = usable && data.length === file.size && hex(await contentRoot(data, file.chunk_size)) === file.root;
       check(ok, "content.match", `${id}: ${data.length} bytes, as recorded`,
         `${id}: the file is not the recorded one (${data.length} bytes, recorded ${file.size})`);
+    }
+  }
+  for (const { item, links = [] } of items) await checkRecording(item, links);
+
+  async function checkRecording(id, links) {
+    const capture = histories.get(id)?.find(({ e }) => e.event.type === "received")?.e.event.capture;
+    if (!capture) {
+      if (links.length) add("fail", "recording.chain", `${id} carries camera links the log knows nothing of`);
+      return;
+    }
+    let camera;
+    try {
+      camera = await parseKey(capture.camera);
+    } catch {
+      return add("fail", "recording.camera", "the log names a malformed camera key");
+    }
+    if (!cameras.length) add("note", "recording.camera", `signed by ${camera.name}, the key the service recorded: give the camera's key to check it`);
+    else check(cameras.some((k) => k.trim() === capture.camera), "recording.camera",
+      `signed by ${camera.name}, a camera you name`, `signed by ${camera.name}, which is none of your cameras`);
+    const chain = { recording: "", hashes: [], bytes: 0, closed: false, head: "" };
+    for (const [second, note] of links.entries()) {
+      const why = await pushLink(chain, note, camera);
+      if (why) return add("fail", "recording.chain", `link ${second} of ${id} ${why}`);
+    }
+    const seconds = chain.hashes.length - (chain.closed ? 1 : 0);
+    if (chain.head !== capture.head || seconds !== capture.seconds || chain.closed !== capture.closed) {
+      return add("fail", "recording.chain", `${id} has ${seconds} signed seconds, not the ${capture.seconds} the service received`);
+    }
+    add("pass", "recording.chain", `${seconds} seconds, each signed and in order`);
+    if (!chain.closed) add("note", "recording.closed", `the camera never closed it: ${seconds} seconds are proven, what followed is unknown`);
+    const data = files.get(id);
+    if (data) {
+      const pieces = await pieceHashes(data, links);
+      check(data.length === chain.bytes && pieces.length === chain.hashes.length && pieces.every((h, i) => h === chain.hashes[i]),
+        "recording.footage", "the file is, second for second, what the camera signed", "the file is not what the camera signed");
     }
   }
   return done();

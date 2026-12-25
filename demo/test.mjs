@@ -99,4 +99,43 @@ for (const [quorum, expected] of [[1, []], [2, ["checkpoint.witnessed"]]]) {
   assert.deepEqual(failed(js.findings), failed(JSON.parse(run.stdout).findings), `quorum ${quorum}`);
   compared++;
 }
+// The recording that was signed by a camera while it was made, and ways to falsify it.
+const cameraKey = read("sample-camera/camera.pub").trim();
+const cameraLogKey = read("sample-camera/log.pub").trim();
+const cameraWitness = read("sample-camera/witness.pub").trim();
+const linksOf = (b) => b.items[0].links;
+const recordings = {
+  untouched: () => {},
+  "one byte of one second": (s) => (s.files.values().next().value[200_000] ^= 1),
+  "bytes added at the end": (s) => {
+    const [id, data] = s.files.entries().next().value;
+    s.files.set(id, new Uint8Array([...data, 1, 2, 3]));
+  },
+  "a second dropped": (s) => linksOf(s.bundle).splice(3, 1),
+  "two seconds swapped": (s) => ([linksOf(s.bundle)[2], linksOf(s.bundle)[3]] = [linksOf(s.bundle)[3], linksOf(s.bundle)[2]]),
+  "the end cut off": (s) => linksOf(s.bundle).splice(5),
+  "no closing link": (s) => linksOf(s.bundle).pop(),
+  "a link altered": (s) => (linksOf(s.bundle)[1] = linksOf(s.bundle)[1].replace(/"time_ms":\d/, '"time_ms":9')),
+  "no links": (s) => (s.bundle.items[0].links = []),
+  "another camera named": (s) => (s.cameras = [cameraWitness]),
+  "no camera named": (s) => (s.cameras = []),
+};
+for (const [name, alter] of Object.entries(recordings)) {
+  const state = { ...load("sample-camera"), cameras: [cameraKey] };
+  alter(state);
+  const dir = mkdtempSync(join(tmpdir(), "custody-"));
+  writeFileSync(join(dir, "bundle.json"), JSON.stringify(state.bundle));
+  execFileSync("mkdir", ["-p", join(dir, "content")]);
+  for (const [file, data] of state.files) writeFileSync(join(dir, "content", file), data);
+  const args = ["verify", dir, "--json", "--key", cameraLogKey, "--witness", cameraWitness, ...state.cameras.flatMap((k) => ["--camera", k])];
+  const run = spawnSync(binary, args, { encoding: "utf8" });
+  assert.ok(run.status === 0 || run.status === 1, `recording, ${name}: ${run.stderr}`);
+  const failed = (findings) => [...new Set(findings.filter((f) => f.status === "fail").map((f) => f.check))].sort();
+  const rust = failed(JSON.parse(run.stdout).findings);
+  const js = await verify(state.bundle, state.files, { pinnedKey: cameraLogKey, witnesses: [cameraWitness], cameras: state.cameras });
+  assert.deepEqual(failed(js.findings), rust, `recording, ${name}`);
+  const passes = ["untouched", "no camera named"].includes(name);
+  assert.equal(rust.length === 0, passes, `recording, ${name}: ${rust}`);
+  compared++;
+}
 console.log(`${compared} bundles: both verifiers agree`);
