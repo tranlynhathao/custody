@@ -30,11 +30,12 @@ pub use linux::confine;
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
+    // `Access` is also the name of this module's parameters, so the trait comes in unnamed.
     use landlock::{
-        AccessFs, BitFlags, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
-        RulesetCreated, RulesetCreatedAttr, ABI,
+        Access as _, AccessFs, BitFlags, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset,
+        RulesetAttr, RulesetCreated, RulesetCreatedAttr, ABI,
     };
-    use seccompiler::{sock_filter, BpfProgram, SeccompAction, SeccompFilter};
+    use seccompiler::{sock_filter, BpfProgram, SeccompAction, SeccompFilter, TargetArch};
     use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::unix::process::CommandExt;
     use std::path::PathBuf;
@@ -150,7 +151,7 @@ mod linux {
             REFUSED.iter().map(|&n| (n as i64, Vec::new())).collect(),
             SeccompAction::Allow,
             SeccompAction::Errno(libc::EPERM as u32),
-            std::env::consts::ARCH.try_into().map_err(other)?,
+            TargetArch::try_from(std::env::consts::ARCH).map_err(other)?,
         )
         .map_err(other)?;
         // On x86_64 the x32 numbers name the same calls and would slip past a list of refusals.
@@ -176,7 +177,8 @@ mod linux {
             ),
             step(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_ALLOW),
         ];
-        Ok([x32, filter.try_into().map_err(other)?])
+        let refused: BpfProgram = filter.try_into().map_err(other)?;
+        Ok([x32, refused])
     }
 
     /// Makes `command` start inside the jail.

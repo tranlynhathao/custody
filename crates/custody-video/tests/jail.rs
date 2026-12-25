@@ -37,9 +37,10 @@ fn only_the_granted_files_can_be_read_or_written() {
     let (mine, secret) = (granted.join("mine"), other.join("secret"));
     std::fs::write(&mine, "mine").unwrap();
     std::fs::write(&secret, "secret").unwrap();
+    let writable = [granted.as_path()];
     let access = || Access {
         read: &[],
-        write: std::slice::from_ref(&granted.as_path()),
+        write: &writable,
     };
 
     assert_eq!(run("cat", &[text(&mine)], Some(access())).stdout, b"mine");
