@@ -149,7 +149,10 @@ def measure(records, tilt):
     import numpy as np
 
     grid = 320
+    cells = (np.arange(grid) + 0.5) / grid
     steps = (np.arange(20) + 0.5) / 20
+    angle = math.radians(tilt)
+    cos, sin = math.cos(angle), math.sin(angle)
     left, outside = [], 0.0
     for record in records:
         width, height = record["width"], record["height"]
@@ -158,27 +161,24 @@ def measure(records, tilt):
             c0, r0 = max(0, round(x * grid)), max(0, round(y * grid))
             c1, r1 = min(grid, round((x + w) * grid)), min(grid, round((y + h) * grid))
             mask[r0:max(r1, r0 + 1), c0:max(c1, c0 + 1)] = True
+        # Where each cell of the damaged picture was before it was turned about the middle.
+        qx, qy = np.meshgrid(cells * width, cells * height)
+        ex, ey = qx - width / 2, qy - height / 2
+        px = (width / 2 + cos * ex - sin * ey) / width
+        py = (height / 2 + sin * ex + cos * ey) / height
         real = np.zeros((grid, grid), bool)
         for x, y, w, h in record["truth"]:
-            for margin, target in ((MARGIN, real), (0.0, None)):
-                xs = x - w * margin + steps * w * (1 + 2 * margin)
-                ys = y - h * margin + steps * h * (1 + 2 * margin)
-                if target is not None:
-                    xs = x - w * margin + (np.arange(80) + 0.5) / 80 * w * (1 + 2 * margin)
-                    ys = y - h * margin + (np.arange(80) + 0.5) / 80 * h * (1 + 2 * margin)
-                px, py = np.meshgrid(xs * width, ys * height)
-                # Where this point of the face went when the picture was turned about its middle.
-                angle = math.radians(tilt)
-                dx, dy = px - width / 2, py - height / 2
-                qx = (width / 2 + math.cos(angle) * dx + math.sin(angle) * dy) / width
-                qy = (height / 2 - math.sin(angle) * dx + math.cos(angle) * dy) / height
-                inside = (qx >= 0) & (qx < 1) & (qy >= 0) & (qy < 1)
-                cx = np.clip((qx * grid).astype(int), 0, grid - 1)
-                cy = np.clip((qy * grid).astype(int), 0, grid - 1)
-                if target is not None:
-                    target[cy[inside], cx[inside]] = True
-                elif inside.mean() >= 0.5:
-                    left.append((round(h * height), mask[cy[inside], cx[inside]].mean() < 0.8))
+            real |= ((px >= x - w * MARGIN) & (px <= x + w * (1 + MARGIN))
+                     & (py >= y - h * MARGIN) & (py <= y + h * (1 + MARGIN)))
+            # And where points of the face went.
+            fx, fy = np.meshgrid((x + steps * w) * width - width / 2, (y + steps * h) * height - height / 2)
+            tx = (width / 2 + cos * fx + sin * fy) / width
+            ty = (height / 2 - sin * fx + cos * fy) / height
+            inside = (tx >= 0) & (tx < 1) & (ty >= 0) & (ty < 1)
+            if inside.mean() >= 0.5:
+                column = (tx[inside] * grid).astype(int)
+                row = (ty[inside] * grid).astype(int)
+                left.append((round(h * height), mask[row, column].mean() < 0.8))
         outside += (mask & ~real).mean()
     small = [missed for px, missed in left if px < 32]
     return sum(m for _, m in left) / len(left), len(left), sum(small) / len(small), outside / len(records)
