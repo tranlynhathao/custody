@@ -84,7 +84,7 @@ A face counts as left visible when less than 80 % of its annotated box would be 
 
 The price is the last line (a head turned away counts there). Model, thresholds and head shape were chosen on 500 **other** images among 2,308 combinations, allowing 5 % more of the picture: [all operating points](bench/faces/results.md), [every face](bench/faces/faces.csv), [script](bench/faces/measure.py) and [workflow](.github/workflows/bench.yml); images CC BY 2.0, annotations CC BY 4.0, neither stored here. These are still photographs, not body-camera footage, and one face in eighteen is still missed: **the output is a draft for a person to correct, not a redaction**.
 
-In the demo footage, where the renderer knows where everyone's eyes are, all four people are hidden in 120 of 120 frames; with faces alone, the small one crossing behind in profile is hidden in 113 ([footage.rs](crates/custody-video/tests/footage.rs)). It is slow: about 2 s per picture on one core of a GitHub runner, more with each person, and a video is searched 10 times a second.
+In the demo footage, where the renderer knows where everyone's eyes are, all four people are hidden in 120 of 120 frames; with faces alone, the small one crossing behind in profile is hidden in 113 ([footage.rs](crates/custody-video/tests/footage.rs)). Searching these 8 s takes 55 s on a 4-core GitHub runner, against 250 s one frame after another: frames are searched side by side, and a picture that has not changed only every third time. A shaking camera changes every picture: 117 s, and the small one is then hidden in 110 of 114 frames.
 
 ## What it cannot do
 
