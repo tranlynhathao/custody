@@ -63,7 +63,7 @@ def run(data):
 
     def part(i):
         paths = "".join(f"{images / f'{k}.jpg'}\n" for k in chosen[i::workers])
-        return subprocess.run([binary], input=paths, capture_output=True, text=True, check=True).stdout
+        return subprocess.run([binary], input=paths, stdout=subprocess.PIPE, text=True, check=True).stdout
 
     with ThreadPoolExecutor(workers) as pool:
         lines = "".join(pool.map(part, range(workers))).splitlines()

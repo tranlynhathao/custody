@@ -75,11 +75,11 @@ def run(data):
 
     def part(i):
         paths = "".join(f"{images / f'{k}.jpg'}\n" for k in chosen[i::workers])
-        return subprocess.run([binary, *models], input=paths, capture_output=True, text=True, check=True).stdout
+        return subprocess.run([binary, *models], input=paths, stdout=subprocess.PIPE, text=True, check=True).stdout
 
     # Alone on the machine, so that the times are those of one core doing nothing else.
     alone = "".join(f"{images / f'{k}.jpg'}\n" for k in chosen[:60])
-    timing = subprocess.run([binary, *models], input=alone, capture_output=True, text=True, check=True).stdout
+    timing = subprocess.run([binary, *models], input=alone, stdout=subprocess.PIPE, text=True, check=True).stdout
     (data / "timing.jsonl").write_text(timing)
     if os.environ.get("TIMING_ONLY"):
         return
