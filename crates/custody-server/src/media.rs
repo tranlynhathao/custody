@@ -257,6 +257,7 @@ impl App {
                 &source,
                 &Detector::new(detect::THRESHOLD, true)?,
                 Some(&PersonDetector::shipped()?),
+                redact::Search::default(),
                 Limits::default(),
             )
         })

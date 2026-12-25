@@ -11,6 +11,58 @@ use std::path::Path;
 
 /// Frames per second that are searched; the areas move in straight lines in between.
 pub const DETECT_FPS: f64 = 10.0;
+/// How a video is searched. The detectors see the same thing whatever these say; they decide on
+/// how many cores, and how often a picture that hardly changes is searched again.
+#[derive(Clone, Copy, Debug)]
+pub struct Search {
+    /// Pictures searched side by side.
+    pub threads: usize,
+    /// A picture is searched at least every so many, however still; in between only when it
+    /// differs from the last one searched. What is found moves in straight lines in between.
+    pub every: u32,
+}
+
+impl Default for Search {
+    fn default() -> Self {
+        Self {
+            threads: std::thread::available_parallelism().map_or(1, |n| n.get().min(8)),
+            every: 3,
+        }
+    }
+}
+
+/// The small grey copy by which two frames are compared, and how much of it must have changed
+/// for the camera, or much of what it sees, to have moved.
+const COPY: (usize, usize) = (64, 36);
+const LEVELS: u8 = 12;
+const MOVED: f32 = 0.15;
+
+fn small(frame: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let (across, down) = COPY;
+    let mut copy = Vec::with_capacity(across * down);
+    for row in 0..down {
+        let y = (row * height + height / 2) / down;
+        for column in 0..across {
+            let x = (column * width + width / 2) / across;
+            // The mean of a few pixels around the point, so that grain does not count as motion.
+            let mut sum = 0u32;
+            for dy in 0..4 {
+                for dx in 0..4 {
+                    let at = ((y + dy).min(height - 1) * width + (x + dx).min(width - 1)) * 3;
+                    sum += u32::from(frame[at + 1]);
+                }
+            }
+            copy.push((sum / 16) as u8);
+        }
+    }
+    copy
+}
+
+fn moved(a: &[u8], b: &[u8]) -> bool {
+    let changed = a.iter().zip(b).filter(|(a, b)| a.abs_diff(**b) > LEVELS);
+    changed.count() as f32 > MOVED * a.len() as f32
+}
+
 /// Added around each area before it is hidden.
 pub const MARGIN: f32 = 0.15;
 /// Blocks across the shorter side of an area: too few to recognise a face.
@@ -76,27 +128,78 @@ pub fn find_faces(
     source: &Path,
     detector: &Detector,
     people: Option<&PersonDetector>,
+    search: Search,
     limits: Limits,
 ) -> Result<Regions> {
     let info = probe(source)?;
     let fps = info.fps.min(DETECT_FPS);
     let (width, height) = fit(info.width, info.height, 1280);
     let mut frames = Frames::open(source, width, height, fps, limits)?;
-    let mut seen = Vec::new();
-    let mut frame = Vec::new();
-    let mut n = 0u32;
-    while frames.next_into(&mut frame)? {
-        let image = Image {
-            data: &frame,
-            width: width as usize,
-            height: height as usize,
-        };
-        let mut found = look(detector, people, image)?;
-        found.t = (f64::from(n) / fps) as f32;
-        seen.push(found);
-        n += 1;
-    }
+    let (width, height) = (width as usize, height as usize);
+    let threads = search.threads.max(1);
+
+    let mut seen = std::thread::scope(|scope| -> Result<Vec<Seen>> {
+        // Short, so that only a few frames are ever held.
+        let (send, receive) = std::sync::mpsc::sync_channel::<(u32, Vec<u8>)>(threads);
+        let receive = std::sync::Arc::new(std::sync::Mutex::new(receive));
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                let receive = receive.clone();
+                scope.spawn(move || -> Result<Vec<Seen>> {
+                    let mut found = Vec::new();
+                    loop {
+                        let next = receive.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                        let Ok((n, frame)) = next else {
+                            return Ok(found);
+                        };
+                        let image = Image {
+                            data: &frame,
+                            width,
+                            height,
+                        };
+                        let mut seen = look(detector, people, image)?;
+                        seen.t = (f64::from(n) / fps) as f32;
+                        found.push(seen);
+                    }
+                })
+            })
+            .collect();
+        drop(receive);
+
+        let mut frame = Vec::new();
+        let mut searched: Option<(u32, Vec<u8>)> = None;
+        // The newest frame that was passed over: the last one of the video is searched anyway.
+        let mut passed: Option<(u32, Vec<u8>)> = None;
+        let mut n = 0u32;
+        while frames.next_into(&mut frame)? {
+            let copy = small(&frame, width, height);
+            let due = searched
+                .as_ref()
+                .is_none_or(|(at, then)| n - at >= search.every || moved(then, &copy));
+            if due {
+                searched = Some((n, copy));
+                passed = None;
+                // Workers that all failed have dropped their end; their error is reported below.
+                if send.send((n, frame.clone())).is_err() {
+                    break;
+                }
+            } else {
+                passed = Some((n, frame.clone()));
+            }
+            n += 1;
+        }
+        if let Some(last) = passed {
+            let _ = send.send(last);
+        }
+        drop(send);
+        let mut seen = Vec::new();
+        for worker in workers {
+            seen.extend(worker.join().expect("a search does not panic")?);
+        }
+        Ok(seen)
+    })?;
     frames.finish()?;
+    seen.sort_by(|a, b| a.t.total_cmp(&b.t));
     Ok(join(&seen))
 }
 
@@ -246,4 +349,29 @@ pub fn peaks(source: &Path, buckets: usize, limits: Limits) -> Result<(f64, Vec<
         peaks.push(f32::from(loudest) / 32768.0);
     }
     Ok((total as f64 / f64::from(audio.rate), peaks))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_moving_camera_is_told_from_a_still_one() {
+        let (width, height) = (640usize, 360usize);
+        let picture = |shift: usize| -> Vec<u8> {
+            (0..width * height * 3)
+                .map(|i| {
+                    let x = (i / 3) % width + shift;
+                    if x / 40 % 2 == 0 {
+                        40
+                    } else {
+                        200
+                    }
+                })
+                .collect()
+        };
+        let still = small(&picture(0), width, height);
+        assert!(!moved(&still, &small(&picture(0), width, height)));
+        assert!(moved(&still, &small(&picture(40), width, height)));
+    }
 }
