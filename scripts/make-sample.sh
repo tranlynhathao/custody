@@ -10,7 +10,19 @@ data=${CUSTODY_DATA:?set CUSTODY_DATA to the data directory of the running servi
 witness=${WITNESS_DATA:?set WITNESS_DATA to the data directory of the witness}
 server=${CUSTODY_SERVER:-cargo run -q -p custody-server --}
 work=$(mktemp -d "${TMPDIR:-/tmp}/custody.XXXXXX")
-footage=demo/footage/park.mp4
+# The recording is the footage with a synthetic voice over it (espeak-ng). The address it gives is
+# made up; its place in the sound is what gets beeped out.
+say() { espeak-ng -v en-gb -s 165 -w "$work/$1.wav" "$2"; }
+say before "Unit seven, at the boating lake."
+say address "The caller lives at 14 Willow Court."
+say after "Two people are talking."
+length() { ffprobe -v error -show_entries format=duration -of csv=p=0 "$work/$1.wav"; }
+from=$(length before)
+to=$(echo "$from + $(length address)" | bc)
+footage=$work/footage.mp4
+ffmpeg -loglevel error -i demo/footage/park.mp4 -i "$work/before.wav" -i "$work/address.wav" -i "$work/after.wav" \
+  -filter_complex '[1:a][2:a][3:a]concat=n=3:v=0:a=1,apad[voice]' -map 0:v -map '[voice]' \
+  -c:v copy -c:a aac -ar 44100 -b:a 64k -shortest -movflags +faststart "$footage"
 
 token() { $server dev-token --data "$data" --user "$1" ${2:+--role "$2"}; }
 sam=$(token sam supervisor) olga=$(token olga) auditor=$(token audrey auditor)
@@ -39,7 +51,8 @@ item=${location##*/}
 wait_for "$item" preview
 json "$olga" -X POST "$url/api/items/$item/detect" >/dev/null
 wait_for "$item" detect
-as "$olga" "$url/api/items/$item/regions" | jq -c .found >"$work/areas.json"
+as "$olga" "$url/api/items/$item/regions" |
+  jq -c --argjson from "$from" --argjson to "$to" '.found + {sound: [{from: $from, to: $to, beep: true}]}' >"$work/areas.json"
 json "$olga" -X PUT --data-binary "@$work/areas.json" "$url/api/items/$item/regions"
 json "$olga" -X POST "$url/api/items/$item/redactions" >/dev/null
 wait_for "$item" render
@@ -59,4 +72,4 @@ cp "$witness/witness.pub" demo/sample/witness.pub
 as "$auditor" "$url/api/log/bundle" >demo/sample-log/bundle.json
 # The same export as the holder of the log's key could forge it, with one line taken out.
 node scripts/rebuild-log.mjs demo/sample-log/bundle.json demo/sample/bundle.json "$data/log.key" demo/sample-rebuilt/bundle.json
-echo "original $item, hidden copy $copy, $(jq '[.tracks[]] | length' "$work/areas.json") areas"
+echo "original $item, hidden copy $copy, $(jq '.tracks | length' "$work/areas.json") areas, sound out from $from to $to s"

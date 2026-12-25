@@ -93,7 +93,7 @@ const things = new Map();
 for (const { data } of fullLog.bundle.entries) {
   const entry = decodeEntry(data);
   if (entry?.event.type === "received") things.set(entry.item, "the recording");
-  if (entry?.event.type === "derived") things.set(entry.item, "the copy with faces hidden");
+  if (entry?.event.type === "derived") things.set(entry.item, "the redacted copy");
 }
 const name = (who) => (who === "service" ? "The service" : who.charAt(0).toUpperCase() + who.slice(1));
 const thing = (item) => things.get(item) ?? "a file";
@@ -325,11 +325,43 @@ function drawTree() {
   drawn.replaceChildren(out, dots);
 }
 
+// The sound of a file as a curve, decoded by the browser from the same bytes that are checked: a
+// stretch that was taken out shows at a glance.
+let audio;
+function loudness(data, video) {
+  const box = make("div", { className: "wave", hidden: true });
+  const head = make("i", {});
+  audio ??= new OfflineAudioContext(1, 1, 44100);
+  audio.decodeAudioData(data.slice().buffer).then((sound) => {
+    const samples = sound.getChannelData(0);
+    const each = Math.ceil(samples.length / 240);
+    let d = "";
+    for (let i = 0; i * each < samples.length; i++) {
+      let loudest = 0;
+      for (const s of samples.subarray(i * each, (i + 1) * each)) loudest = Math.max(loudest, Math.abs(s));
+      const h = Math.max(0.6, Math.min(1, loudest * 1.4) * 48);
+      d += `M${i + 0.5} ${50 - h}V${50 + h}`;
+    }
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 240 100");
+    svg.setAttribute("preserveAspectRatio", "none");
+    const path = document.createElementNS(svg.namespaceURI, "path");
+    path.setAttribute("d", d);
+    svg.append(path);
+    box.replaceChildren(svg, head);
+    box.hidden = false;
+    video.addEventListener("timeupdate", () => (head.style.left = `${(100 * video.currentTime) / sound.duration}%`));
+  // A file with no sound, or one altered past decoding, has no curve.
+  }, () => {});
+  box.setAttribute("aria-hidden", "true");
+  return box;
+}
+
 function drawExhibits() {
   videos.forEach(URL.revokeObjectURL);
   videos = [];
   // The recording first, then what was made from it, then anything nobody recorded.
-  const order = ["the recording", "the copy with faces hidden"];
+  const order = ["the recording", "the redacted copy"];
   const rank = ([id]) => (order.includes(thing(id)) ? order.indexOf(thing(id)) : order.length);
   const shown = [...state.files].sort((a, b) => rank(a) - rank(b)).map(([id, data], i) => {
     const video = make("video", { muted: true, loop: true, playsInline: true, preload: "auto" });
@@ -342,9 +374,22 @@ function drawExhibits() {
     const play = () => (video.paused ? video.play() : video.pause());
     video.addEventListener("click", play);
     video.addEventListener("keydown", (e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), play()));
-    const label = id === "extra" ? "a file from nowhere" : ["recording", "faces hidden"][rank([id])];
-    const figure = make("figure", {}, make("div", { className: "lens" }, video),
-      make("figcaption", {}, make("b", { textContent: `Exhibit ${"ABCDEF"[i]}` }), make("span", { textContent: label ?? "a file" })));
+    const label = id === "extra" ? "a file from nowhere" : ["recording", "redacted copy"][rank([id])];
+    const hear = make("button", { type: "button", className: "hear", textContent: "Listen", ariaPressed: "false" });
+    hear.addEventListener("click", () => {
+      const listen = hear.ariaPressed !== "true";
+      // One voice at a time, from the start, so the two copies can be compared by ear.
+      for (const other of document.querySelectorAll("#exhibits video")) other.muted = true;
+      for (const other of document.querySelectorAll(".hear")) other.ariaPressed = "false";
+      if (!listen) return;
+      hear.ariaPressed = "true";
+      video.muted = false;
+      video.currentTime = 0;
+      video.play();
+    });
+    const wave = loudness(data, video);
+    const figure = make("figure", {}, make("div", { className: "lens" }, video), wave,
+      make("figcaption", {}, make("b", { textContent: `Exhibit ${"ABCDEF"[i]}` }), make("span", { textContent: label ?? "a file" }), hear));
     figure.dataset.item = id;
     return figure;
   });

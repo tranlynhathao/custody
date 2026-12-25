@@ -29,7 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg jq
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg jq bc espeak-ng
       - run: cargo build --locked -p custody-server -p custody-witness -p custody-cli
       - name: Make the samples
         run: |

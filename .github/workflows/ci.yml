@@ -52,7 +52,7 @@ jobs:
       - run: cargo build -p custody-server --locked
       - run: npm ci && npx playwright install --with-deps chromium
         working-directory: e2e
-      - run: mkdir screenshots && node --test-timeout=300000 e2e/web.mjs target/debug/custody-server
+      - run: mkdir screenshots && node --test-timeout=900000 e2e/web.mjs target/debug/custody-server
         env:
           E2E_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
           E2E_SCREENSHOTS: screenshots

@@ -82,7 +82,7 @@ async function open(who) {
 }
 
 async function until(what, ready) {
-  for (let i = 0; i < 900; i++) {
+  for (let i = 0; i < 3000; i++) {
     const found = await ready();
     if (found) return found;
     await new Promise((r) => setTimeout(r, 200));
@@ -200,12 +200,18 @@ test("an area is drawn, moved and resized by dragging, then saved", async () => 
   await context.close();
 });
 
-test("a stretch of sound picked on the curve is silent in the hidden copy", async () => {
+test("heads are found, and a stretch of sound picked on the curve is silent in the hidden copy", async () => {
   const scratch = mkdtempSync(join(tmpdir(), "custody-sound-"));
   const source = join(scratch, "talk.mp4");
-  execFileSync("ffmpeg", ["-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=10:duration=4",
-    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=4", "-c:a", "aac", "-pix_fmt", "yuv420p", "-y", source]);
+  // The demo footage with a tone that swells and dies like talk.
+  execFileSync("ffmpeg", ["-loglevel", "error", "-i", join(root, "demo/footage/park.mp4"), "-f", "lavfi", "-i",
+    "aevalsrc=sin(2*PI*440*t)*(0.15+0.6*abs(sin(2*PI*1.3*t)*sin(2*PI*0.35*t))):s=48000:d=8",
+    "-c:v", "copy", "-c:a", "aac", "-shortest", "-y", source]);
   const item = await uploadVideo("talk.mp4", readFileSync(source));
+  await api(olga, `/api/items/${item}/detect`, { method: "POST" });
+  await jobDone(item, "detect");
+  const { found } = await (await api(olga, `/api/items/${item}/regions`)).json();
+  assert.ok(found.tracks.filter((t) => t.person).length >= 3, "the people are found");
 
   const { context, page, errors } = await open(olga);
   await page.goto(`${base}/#/item/${item}`);
@@ -215,14 +221,14 @@ test("a stretch of sound picked on the curve is silent in the hidden copy", asyn
   const at = await wave.boundingBox();
   await page.mouse.move(at.x + at.width * 0.25, at.y + at.height / 2);
   await page.mouse.down();
-  await page.mouse.move(at.x + at.width * 0.75, at.y + at.height / 2, { steps: 8 });
+  await page.mouse.move(at.x + at.width * 0.625, at.y + at.height / 2, { steps: 8 });
   await page.mouse.up();
   await page.getByLabel("start of stretch 1 in seconds").waitFor();
   await page.getByRole("button", { name: "Save reviewed areas" }).click();
   await page.getByText("Reviewed areas saved and recorded").waitFor();
   const { reviewed } = await (await api(olga, `/api/items/${item}/regions`)).json();
   const [span] = reviewed.sound;
-  assert.ok(Math.abs(span.from - 1) < 0.05 && Math.abs(span.to - 3) < 0.05, JSON.stringify(span));
+  assert.ok(Math.abs(span.from - 2) < 0.1 && Math.abs(span.to - 5) < 0.1, JSON.stringify(span));
 
   await page.getByRole("button", { name: "Make hidden copy" }).click();
   const { result_item } = await jobDone(item, "render");
@@ -230,11 +236,11 @@ test("a stretch of sound picked on the curve is silent in the hidden copy", asyn
   writeFileSync(copy, Buffer.from(await (await api(olga, `/api/items/${result_item}/content`)).arrayBuffer()));
   const heard = samples(copy);
   const [from, to] = [Math.floor(span.from * 48000), Math.ceil(span.to * 48000)];
-  assert.ok(heard.length >= 4 * 48000);
+  assert.ok(heard.length >= 7 * 48000);
   assert.equal(heard.subarray(from, to).findIndex((s) => s !== 0), -1, "a sample inside the stretch is not silent");
   // The tone is still there on both sides.
   const loudest = (part) => part.reduce((m, s) => Math.max(m, Math.abs(s)), 0);
-  assert.ok(loudest(heard.subarray(0, from)) > 2000 && loudest(heard.subarray(to, 4 * 48000)) > 2000);
+  assert.ok(loudest(heard.subarray(0, from)) > 2000 && loudest(heard.subarray(to, 7 * 48000)) > 2000);
 
   // The page at a desk and on a phone, light and dark: nothing scrolls sideways.
   await page.reload();
