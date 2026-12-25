@@ -53,6 +53,7 @@ pub fn config(database_url: &str, store: Arc<InMemory>, anchor: PathBuf) -> Conf
         max_upload: 64 << 20,
         witnesses: Vec::new(),
         witness_quorum: None,
+        cameras: Vec::new(),
     }
 }
 

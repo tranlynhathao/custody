@@ -34,6 +34,23 @@ CREATE TABLE IF NOT EXISTS uploads (
     received BIGINT NOT NULL DEFAULT 0,
     done BOOLEAN NOT NULL DEFAULT FALSE
 );
+-- An upload that a camera signs second by second while it records.
+CREATE TABLE IF NOT EXISTS recordings (
+    upload_id TEXT PRIMARY KEY REFERENCES uploads (id) ON DELETE CASCADE,
+    recording TEXT NOT NULL UNIQUE,
+    camera TEXT NOT NULL,
+    links BIGINT NOT NULL DEFAULT 0,
+    closed BOOLEAN NOT NULL DEFAULT FALSE,
+    head TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS links (
+    upload_id TEXT NOT NULL,
+    seq BIGINT NOT NULL,
+    note TEXT NOT NULL,
+    PRIMARY KEY (upload_id, seq)
+);
+
 CREATE TABLE IF NOT EXISTS chunks (
     item_id TEXT NOT NULL,
     idx BIGINT NOT NULL,

@@ -114,7 +114,15 @@ pub async fn create(
         items.push(BundleItem {
             item: id.clone(),
             path,
-            links: Vec::new(),
+            links: tx
+                .query(
+                    "SELECT note FROM links WHERE upload_id = $1 ORDER BY seq",
+                    &[id],
+                )
+                .await?
+                .iter()
+                .map(|r| r.get(0))
+                .collect(),
         });
         let event = Event::Exported {
             export_id: export_id.clone(),

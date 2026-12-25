@@ -21,7 +21,8 @@ pub struct Link {
     pub sha256: String,
     /// SHA-256 of the signed link before this one; absent on the first.
     pub prev: Option<String>,
-    /// The camera was stopped here. Without this the recording was cut off.
+    /// The camera was stopped here: an empty link that closes the recording. Without it the
+    /// recording was cut off.
     pub last: bool,
 }
 
@@ -50,7 +51,8 @@ impl Link {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Chain {
     pub recording: String,
-    pub seconds: u32,
+    /// How many links, the closing one included.
+    pub links: u32,
     pub bytes: u64,
     /// The camera closed it.
     pub closed: bool,
@@ -62,27 +64,35 @@ pub struct Chain {
 }
 
 impl Chain {
+    /// The links that carry footage.
+    pub fn seconds(&self) -> u32 {
+        self.links - u32::from(self.closed)
+    }
+
     /// Takes the next link, or says why it is not the next one.
     pub fn push(&mut self, note: &str, camera: &VerifierKey) -> Result<Link, &'static str> {
         let link = Link::open(note, camera).ok_or("is not signed by this camera")?;
         if self.closed {
             return Err("comes after the camera closed the recording");
         }
-        if self.seconds > 0 && link.recording != self.recording {
+        if self.links > 0 && link.recording != self.recording {
             return Err("belongs to another recording");
         }
-        if link.seq != self.seconds {
+        if link.seq != self.links {
             return Err("is out of order: a second is missing or was moved");
         }
-        let expected = (self.seconds > 0).then_some(self.head.as_str());
+        let expected = (self.links > 0).then_some(self.head.as_str());
         if link.prev.as_deref() != expected {
             return Err("does not follow the link before it");
         }
-        if self.seconds == 0 {
+        if link.last != (link.size == 0) {
+            return Err("closes the recording with footage, or is empty without closing it");
+        }
+        if self.links == 0 {
             self.recording = link.recording.clone();
             self.from_ms = link.time_ms;
         }
-        self.seconds += 1;
+        self.links += 1;
         self.bytes = self.bytes.saturating_add(link.size);
         self.closed = link.last;
         self.head = sha256_hex(note.as_bytes());
@@ -139,6 +149,10 @@ impl Pieces {
     /// The hash of each piece that was reached.
     pub fn finish(mut self) -> Vec<String> {
         self.close();
+        // Pieces the file did not reach hash as empty, which only an empty piece matches.
+        while self.sizes.pop_front().is_some() {
+            self.close();
+        }
         self.hashes
     }
 }

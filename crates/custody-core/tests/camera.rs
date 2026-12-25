@@ -23,16 +23,18 @@ fn second(n: u32) -> Vec<u8> {
 
 fn record(by: &NoteSigner, recording: &str, seconds: u32, close: bool) -> Vec<String> {
     let mut prev = None;
-    (0..seconds)
+    (0..seconds + u32::from(close))
         .map(|seq| {
+            let last = seq == seconds;
+            let footage = if last { Vec::new() } else { second(seq) };
             let note = Link {
                 recording: recording.into(),
                 seq,
                 time_ms: 1_000 * u64::from(seq),
-                size: second(seq).len() as u64,
-                sha256: sha256_hex(&second(seq)),
+                size: footage.len() as u64,
+                sha256: sha256_hex(&footage),
                 prev: prev.clone(),
-                last: close && seq + 1 == seconds,
+                last,
             }
             .sign(by);
             prev = Some(sha256_hex(note.as_bytes()));
@@ -60,7 +62,7 @@ fn export(links: &[String], file: &[u8], closed: bool) -> Bundle {
             capture: Some(Capture {
                 camera: camera().verifier().encode(),
                 head: sha256_hex(links.last().unwrap().as_bytes()),
-                seconds: links.len() as u32,
+                seconds: links.len() as u32 - u32::from(closed),
                 closed,
             }),
         },

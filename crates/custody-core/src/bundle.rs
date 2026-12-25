@@ -288,15 +288,17 @@ fn check_recordings(
             continue;
         }
         if chain.head != capture.head
-            || chain.seconds != capture.seconds
+            || chain.seconds() != capture.seconds
             || chain.closed != capture.closed
         {
             report.add(
                 Status::Fail,
                 "recording.chain",
                 format!(
-                    "{} has {} links, not the {} the service received",
-                    item.item, chain.seconds, capture.seconds
+                    "{} has {} signed seconds, not the {} the service received",
+                    item.item,
+                    chain.seconds(),
+                    capture.seconds
                 ),
             );
             continue;
@@ -304,7 +306,7 @@ fn check_recordings(
         report.add(
             Status::Pass,
             "recording.chain",
-            format!("{} seconds, each signed and in order", chain.seconds),
+            format!("{} seconds, each signed and in order", chain.seconds()),
         );
         if !chain.closed {
             report.add(
@@ -312,7 +314,7 @@ fn check_recordings(
                 "recording.closed",
                 format!(
                     "the camera never closed it: {} seconds are proven, what followed is unknown",
-                    chain.seconds
+                    chain.seconds()
                 ),
             );
         }

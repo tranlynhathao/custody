@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use custody_core::note::NoteSigner;
+use custody_core::note::{NoteSigner, VerifierKey};
 use custody_server::auth::{Auth, DevIssuer};
 use custody_server::retention::Retention;
 use custody_server::{router, App, Config};
@@ -74,6 +74,10 @@ struct Serve {
     /// A witness that cosigns checkpoints, as `URL VERIFIER_KEY`. Repeat for several.
     #[arg(long = "witness", env = "CUSTODY_WITNESS")]
     witnesses: Vec<String>,
+    /// The verifier key of a camera whose signed recordings are accepted (the key or a file
+    /// with it). Repeat for several.
+    #[arg(long = "camera", env = "CUSTODY_CAMERA")]
+    cameras: Vec<String>,
     /// How many witnesses must have signed what is exported; all of them unless given.
     #[arg(long, env = "CUSTODY_WITNESS_QUORUM")]
     witness_quorum: Option<usize>,
@@ -148,6 +152,18 @@ async fn serve(args: Serve) -> Result<()> {
             Ok((url.to_string(), key))
         })
         .collect::<Result<Vec<_>>>()?;
+    let cameras = args
+        .cameras
+        .iter()
+        .map(|key| {
+            let key = match Path::new(key.trim()).is_file() {
+                true => std::fs::read_to_string(key.trim())?,
+                false => key.clone(),
+            };
+            let key = VerifierKey::parse(&key).context("a camera is a verifier key")?;
+            Ok(key.encode())
+        })
+        .collect::<Result<Vec<_>>>()?;
     tracing::info!("log key: {}", signer.verifier().encode());
     std::fs::write(args.data.join("log.pub"), signer.verifier().encode())?;
     let app = App::new(Config {
@@ -161,6 +177,7 @@ async fn serve(args: Serve) -> Result<()> {
         max_upload: args.max_upload,
         witnesses,
         witness_quorum: args.witness_quorum,
+        cameras,
     })
     .await?;
     tokio::spawn(app.clone().keep_house(std::time::Duration::from_secs(10)));
