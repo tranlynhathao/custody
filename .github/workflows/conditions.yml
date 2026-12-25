@@ -1,0 +1,56 @@
+# The face search on damaged pictures, one job for each kind of damage. Started by hand, or by
+# pushing a branch named bench-conditions.
+name: conditions
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["bench-conditions"]
+
+permissions:
+  contents: read
+
+jobs:
+  list:
+    runs-on: ubuntu-latest
+    outputs:
+      names: ${{ steps.names.outputs.names }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: names
+        run: echo "names=$(python3 bench/conditions/measure.py names)" >>"$GITHUB_OUTPUT"
+
+  search:
+    needs: list
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        condition: ${{ fromJSON(needs.list.outputs.names) }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - run: pip install numpy==2.* pillow==12.*
+      - run: python3 bench/conditions/measure.py run --condition "${{ matrix.condition }}" --data "$RUNNER_TEMP/faces"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: found-${{ matrix.condition }}
+          path: ${{ runner.temp }}/faces/${{ matrix.condition }}.jsonl
+
+  report:
+    needs: search
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: found-*
+          path: found
+      - run: pip install numpy==2.*
+      - run: python3 bench/conditions/measure.py report --data found
+      - uses: actions/upload-artifact@v4
+        with:
+          name: conditions
+          path: |
+            bench/conditions/results.md
+            found
