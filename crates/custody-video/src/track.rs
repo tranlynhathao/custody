@@ -136,7 +136,7 @@ impl Regions {
 
 /// A face not seen for this long is over, and so is a person, who is found more steadily and
 /// whose longer absence is worth bridging.
-const FACE_LOST_AFTER: f32 = 1.0;
+const FACE_LOST_AFTER: f32 = 2.0;
 const PERSON_LOST_AFTER: f32 = 2.0;
 
 /// Boxes of successive frames joined into tracks by how much they overlap.
