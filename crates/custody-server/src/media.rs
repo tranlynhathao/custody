@@ -236,7 +236,11 @@ impl App {
         let scratch = Scratch::new()?;
         let source = self.materialize(item, size, &scratch).await?;
         let regions = blocking(move || {
-            redact::find_faces(&source, &Detector::new(detect::THRESHOLD, true)?, Limits::default())
+            redact::find_faces(
+                &source,
+                &Detector::new(detect::THRESHOLD, true)?,
+                Limits::default(),
+            )
         })
         .await?;
         let db = self.db.get().await?;
