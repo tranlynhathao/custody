@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Rebuilds demo/sample and demo/sample-log by running the whole workflow on a fresh service
-# that uses the local test issuer. CUSTODY_DATA is that service's data directory.
+# Rebuilds demo/sample, demo/sample-log and demo/sample-rebuilt by running the whole workflow on
+# a fresh service that uses the local test issuer and has a witness. CUSTODY_DATA is that
+# service's data directory, WITNESS_DATA the witness's. .github/workflows/sample.yml sets both up.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 url=${CUSTODY_URL:-http://127.0.0.1:8080}
 data=${CUSTODY_DATA:?set CUSTODY_DATA to the data directory of the running service}
+witness=${WITNESS_DATA:?set WITNESS_DATA to the data directory of the witness}
 server=${CUSTODY_SERVER:-cargo run -q -p custody-server --}
 work=$(mktemp -d "${TMPDIR:-/tmp}/custody.XXXXXX")
 footage=demo/footage/park.mp4
@@ -43,7 +45,7 @@ json "$olga" -X POST "$url/api/items/$item/redactions" >/dev/null
 wait_for "$item" render
 copy=$(as "$olga" "$url/api/items/$item/jobs" | jq -r 'map(select(.kind == "render")) | last | .result_item')
 
-mkdir -p demo/sample/content demo/sample-log
+mkdir -p demo/sample/content demo/sample-log demo/sample-rebuilt
 as "$sam" "$url/api/log/checkpoint" >demo/sample/earlier.checkpoint
 size=$(sed -n 2p demo/sample/earlier.checkpoint)
 id=$(json "$sam" -d "{\"items\":[\"$item\",\"$copy\"],\"recipient\":\"District court, registry\",\"since\":[$size]}" \
@@ -53,5 +55,8 @@ rm -f demo/sample/content/*
 cp "$work/bundle.json" demo/sample/
 cp "$work"/content/* demo/sample/content/
 cp "$data/log.pub" demo/sample/log.pub
+cp "$witness/witness.pub" demo/sample/witness.pub
 as "$auditor" "$url/api/log/bundle" >demo/sample-log/bundle.json
+# The same export as the holder of the log's key could forge it, with one line taken out.
+node scripts/rebuild-log.mjs demo/sample-log/bundle.json demo/sample/bundle.json "$data/log.key" demo/sample-rebuilt/bundle.json
 echo "original $item, hidden copy $copy, $(jq '[.tracks[]] | length' "$work/areas.json") areas"

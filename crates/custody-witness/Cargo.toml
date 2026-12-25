@@ -1,0 +1,18 @@
+[package]
+name = "custody-witness"
+description = "A second service with its own key that cosigns a log's checkpoints only while the log grows without rewriting (C2SP tlog-witness)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+base64.workspace = true
+clap = { version = "4", features = ["derive", "env"] }
+custody-core.workspace = true
+hex.workspace = true
+rand = "0.9"
+sha2.workspace = true
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }

@@ -33,5 +33,6 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 
 [dev-dependencies]
+custody-witness.workspace = true
 ed25519-dalek.workspace = true
 tower = { version = "0.5", features = ["util"] }

@@ -62,6 +62,9 @@ struct Serve {
     accept_missing_checkpoint: bool,
     #[arg(long, env = "CUSTODY_MAX_UPLOAD", default_value_t = 20 << 30)]
     max_upload: u64,
+    /// A witness that cosigns checkpoints, as `URL VERIFIER_KEY`. Repeat for several.
+    #[arg(long = "witness", env = "CUSTODY_WITNESS")]
+    witnesses: Vec<String>,
 }
 
 /// A 32-byte secret, created on first use and readable only by its owner.
@@ -117,6 +120,16 @@ async fn serve(args: Serve) -> Result<()> {
         Some(text) => Retention::parse(text).context("retention is kind=days,kind=keep")?,
         None => Retention::default(),
     };
+    let witnesses = args
+        .witnesses
+        .iter()
+        .map(|w| {
+            let (url, key) = w
+                .split_once(' ')
+                .context("a witness is `URL VERIFIER_KEY`")?;
+            Ok((url.to_string(), key.trim().to_string()))
+        })
+        .collect::<Result<Vec<_>>>()?;
     tracing::info!("log key: {}", signer.verifier().encode());
     std::fs::write(args.data.join("log.pub"), signer.verifier().encode())?;
     let app = App::new(Config {
@@ -128,8 +141,13 @@ async fn serve(args: Serve) -> Result<()> {
         accept_missing_checkpoint: args.accept_missing_checkpoint,
         retention,
         max_upload: args.max_upload,
+        witnesses,
     })
     .await?;
+    tokio::spawn(
+        app.clone()
+            .keep_witnessed(std::time::Duration::from_secs(10)),
+    );
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     tracing::info!("listening on {}", args.listen);
     axum::serve(listener, router(app))

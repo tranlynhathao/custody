@@ -100,6 +100,7 @@ fn failed(
         &Options {
             pinned_key: Some(&key),
             seen_checkpoint: seen,
+            ..Default::default()
         },
     )
     .failed()

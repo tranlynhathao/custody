@@ -1,0 +1,51 @@
+# Remakes the demo's sample bundles with a real service and witness, and keeps them as an
+# artifact to be looked at and committed. Start it by hand or push to the branch make-sample.
+name: sample
+
+on:
+  push:
+    branches: [make-sample]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sample:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 30
+    env:
+      DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+      CUSTODY_DATA: ${{ github.workspace }}/target/sample/service
+      CUSTODY_STORE: ${{ github.workspace }}/target/sample/store
+      WITNESS_DATA: ${{ github.workspace }}/target/sample/witness
+      CUSTODY_SERVER: target/debug/custody-server
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg jq
+      - run: cargo build --locked -p custody-server -p custody-witness -p custody-cli
+      - name: Make the samples
+        run: |
+          set -euo pipefail
+          up() { timeout 60 sh -c "until curl -sf $1; do sleep 0.3; done"; }
+          # The first start only creates the log's key, which the witness has to know.
+          target/debug/custody-server serve &
+          up http://127.0.0.1:8080/health
+          kill %1 && wait %1 || true
+          target/debug/custody-witness --log "$CUSTODY_DATA/log.pub" &
+          up http://127.0.0.1:8090/health
+          target/debug/custody-server serve --witness "http://127.0.0.1:8090 $(cat "$WITNESS_DATA/witness.pub")" &
+          up http://127.0.0.1:8080/health
+          scripts/make-sample.sh
+      - run: node demo/test.mjs target/debug/custody
+      - uses: actions/upload-artifact@v4
+        with:
+          name: samples
+          path: demo/sample*

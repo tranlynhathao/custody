@@ -12,6 +12,7 @@ pub mod retention;
 pub mod store;
 pub mod upload;
 pub mod web;
+pub mod witness;
 
 use crate::api::{Item, ITEM_COLUMNS};
 use crate::auth::{Auth, Principal};
@@ -20,6 +21,7 @@ use crate::ledger::{Draft, Ledger};
 use crate::policy::{Action, CaseRole};
 use crate::retention::Retention;
 use crate::store::{root_of, Chunks};
+use crate::witness::Witnesses;
 use anyhow::Context;
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post, put};
@@ -44,6 +46,8 @@ pub struct Config {
     pub accept_missing_checkpoint: bool,
     pub retention: Retention,
     pub max_upload: u64,
+    /// Address and verifier key of each witness that cosigns checkpoints.
+    pub witnesses: Vec<(String, String)>,
 }
 
 pub struct App {
@@ -53,6 +57,7 @@ pub struct App {
     pub ledger: Ledger,
     pub retention: Retention,
     pub max_upload: u64,
+    pub witnesses: Witnesses,
     uploading: Mutex<HashSet<String>>,
     /// Video work is heavy: one job at a time.
     pub media: tokio::sync::Semaphore,
@@ -104,6 +109,7 @@ impl App {
             ledger,
             retention: config.retention,
             max_upload: config.max_upload,
+            witnesses: Witnesses::new(&config.witnesses)?,
             uploading: Mutex::default(),
             media: tokio::sync::Semaphore::new(1),
         });
@@ -117,6 +123,31 @@ impl App {
             .map_err(anyhow::Error::new)
             .context("finish deletions")?;
         Ok(app)
+    }
+
+    /// The checkpoint to hand out, cosigned where witnesses are configured.
+    pub async fn checkpoint(&self, log: &crate::ledger::Writer<'_>) -> String {
+        self.witnesses.checkpoint(log).await
+    }
+
+    /// Shows the witnesses the newest tree now and then, so that little of the log is ever
+    /// known to this service alone.
+    pub async fn keep_witnessed(self: Arc<Self>, every: std::time::Duration) {
+        if self.witnesses.is_empty().await {
+            return;
+        }
+        loop {
+            match self.db.get().await {
+                Ok(db) => match self.ledger.writer(&db).await {
+                    Ok(log) => {
+                        self.checkpoint(&log).await;
+                    }
+                    Err(e) => tracing::error!("cannot read the log: {e}"),
+                },
+                Err(e) => tracing::error!("cannot reach the database: {e}"),
+            }
+            tokio::time::sleep(every).await;
+        }
     }
 
     pub fn lock_upload(&self, id: &str) -> Result<UploadLock<'_>> {

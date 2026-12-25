@@ -51,6 +51,7 @@ pub fn config(database_url: &str, store: Arc<InMemory>, anchor: PathBuf) -> Conf
         accept_missing_checkpoint: false,
         retention: Retention::default(),
         max_upload: 64 << 20,
+        witnesses: Vec::new(),
     }
 }
 
@@ -63,6 +64,11 @@ async fn connect(url: &str) -> tokio_postgres::Client {
 }
 
 pub async fn service() -> Service {
+    service_with(Vec::new()).await
+}
+
+/// A service on a fresh database whose checkpoints these witnesses cosign.
+pub async fn service_with(witnesses: Vec<(String, String)>) -> Service {
     let base = std::env::var("CUSTODY_TEST_DATABASE_URL")
         .expect("set CUSTODY_TEST_DATABASE_URL to run the service tests");
     let name = format!("custody_test_{}", custody_server::new_id());
@@ -75,9 +81,9 @@ pub async fn service() -> Service {
     let database_url = format!("{}/{name}", &base[..base.rfind('/').unwrap()]);
     let store = Arc::new(InMemory::new());
     let anchor = std::env::temp_dir().join(format!("{name}.checkpoint"));
-    let app = App::new(config(&database_url, store.clone(), anchor.clone()))
-        .await
-        .unwrap();
+    let mut settings = config(&database_url, store.clone(), anchor.clone());
+    settings.witnesses = witnesses;
+    let app = App::new(settings).await.unwrap();
     let sql = connect(&database_url).await;
     Service {
         router: router(app.clone()),
@@ -265,6 +271,7 @@ pub fn check(bundle: &Bundle, files: &BTreeMap<String, Vec<u8>>, seen: Option<&s
         &Options {
             pinned_key: Some(&key),
             seen_checkpoint: seen,
+            ..Default::default()
         },
     )
 }

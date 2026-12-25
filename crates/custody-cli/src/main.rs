@@ -23,6 +23,10 @@ enum Command {
         /// Verifier key of the log, obtained independently of the bundle (the key or a file with it).
         #[arg(long)]
         key: Option<String>,
+        /// Verifier key of a witness that must have cosigned the checkpoint (the key or a file
+        /// with it). Repeat to require several.
+        #[arg(long)]
+        witness: Vec<String>,
         /// A checkpoint saved earlier: the bundle's log must extend it.
         #[arg(long)]
         seen: Option<PathBuf>,
@@ -113,6 +117,14 @@ fn print(report: &Report) {
     );
 }
 
+fn key_or_file(key: &str) -> Result<String> {
+    Ok(if Path::new(key).is_file() {
+        fs::read_to_string(key)?.trim().to_string()
+    } else {
+        key.to_string()
+    })
+}
+
 fn run(cli: Cli) -> Result<bool> {
     match cli.command {
         Command::Hash { files } => {
@@ -126,6 +138,7 @@ fn run(cli: Cli) -> Result<bool> {
         Command::Verify {
             bundle: dir,
             key,
+            witness,
             seen,
             save_checkpoint,
             json,
@@ -133,12 +146,11 @@ fn run(cli: Cli) -> Result<bool> {
             let text = fs::read(dir.join("bundle.json"))
                 .with_context(|| format!("no bundle.json in {}", dir.display()))?;
             let bundle: Bundle = serde_json::from_slice(&text).context("bundle.json")?;
-            let key = match key {
-                Some(k) if Path::new(&k).is_file() => {
-                    Some(fs::read_to_string(k)?.trim().to_string())
-                }
-                other => other,
-            };
+            let key = key.map(|k| key_or_file(&k)).transpose()?;
+            let witnesses = witness
+                .iter()
+                .map(|k| key_or_file(k))
+                .collect::<Result<Vec<_>>>()?;
             let seen = seen
                 .map(fs::read_to_string)
                 .transpose()
@@ -150,6 +162,7 @@ fn run(cli: Cli) -> Result<bool> {
                 &Options {
                     pinned_key: key.as_deref(),
                     seen_checkpoint: seen.as_deref(),
+                    witnesses: &witnesses,
                 },
             );
             if json {

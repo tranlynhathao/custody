@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/custody-core", "crates/custody-cli", "crates/custody-server", "crates/custody-video"]
+members = ["crates/custody-core", "crates/custody-cli", "crates/custody-server", "crates/custody-video", "crates/custody-witness"]
 
 [workspace.package]
 version = "0.1.0"
@@ -17,6 +17,7 @@ serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
 custody-core = { path = "crates/custody-core" }
+custody-witness = { path = "crates/custody-witness" }
 
 [profile.dev.package."*"]
 opt-level = 2

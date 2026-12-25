@@ -3,7 +3,7 @@
 use crate::content::ContentDigest;
 use crate::entry::{Entry, Event, FileRecord};
 use crate::merkle::{leaf_hash, verify_consistency, verify_inclusion, Hash, Tree};
-use crate::note::{Checkpoint, VerifierKey};
+use crate::note::{Checkpoint, VerifierKey, WitnessKey};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -142,6 +142,8 @@ pub struct Options<'a> {
     pub pinned_key: Option<&'a str>,
     /// A checkpoint the reader saw earlier or received from someone else.
     pub seen_checkpoint: Option<&'a str>,
+    /// Verifier keys of witnesses, each of which must have cosigned the checkpoint.
+    pub witnesses: &'a [String],
 }
 
 /// `contents` holds the digest of every file found in the bundle, by item, computed with the
@@ -185,6 +187,7 @@ pub fn verify(
     report.size = checkpoint.size;
     report.root = B64.encode(checkpoint.root);
 
+    check_witnesses(&bundle.checkpoint, options.witnesses, &mut report);
     let histories = check_entries(bundle, &checkpoint, &mut report);
     check_seen(bundle, &key, &checkpoint, options, &mut report);
     check_histories(&histories, &mut report);
@@ -335,6 +338,35 @@ fn check_seen(
             format!("extends the earlier checkpoint of {} entries", seen.size),
             "this tree does not extend the earlier checkpoint: the past was rewritten",
         ),
+    }
+}
+
+/// The log's own key can sign any history. A witness signs only a history that extends the
+/// last one it saw, so asking for its signature shows that others were shown this log too.
+fn check_witnesses(note: &str, witnesses: &[String], report: &mut Report) {
+    for key in witnesses {
+        match WitnessKey::parse(key) {
+            Err(e) => report.add(
+                Status::Fail,
+                "checkpoint.witnessed",
+                format!("the witness key: {e}"),
+            ),
+            Ok(witness) => match witness.verify(note) {
+                Ok(time) => report.add(
+                    Status::Pass,
+                    "checkpoint.witnessed",
+                    format!("cosigned by {} at Unix time {time}", witness.name()),
+                ),
+                Err(_) => report.add(
+                    Status::Fail,
+                    "checkpoint.witnessed",
+                    format!(
+                        "no valid cosignature from {}: the witness has not seen this log",
+                        witness.name()
+                    ),
+                ),
+            },
+        }
     }
 }
 

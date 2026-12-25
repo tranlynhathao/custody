@@ -154,7 +154,7 @@ pub async fn create(
             export_id: export_id.clone(),
         },
         log_key: app.ledger.verifier().encode(),
-        checkpoint: log.checkpoint(),
+        checkpoint: app.checkpoint(&log).await,
         entries: lines.into_values().collect(),
         items,
         consistency,
@@ -247,7 +247,8 @@ pub async fn download(
 
 pub async fn checkpoint(State(app): State<Arc<App>>, _who: Principal) -> Result<String> {
     let db = app.db.get().await?;
-    let note = app.ledger.writer(&db).await?.checkpoint();
+    let log = app.ledger.writer(&db).await?;
+    let note = app.checkpoint(&log).await;
     Ok(note)
 }
 
@@ -268,7 +269,7 @@ pub async fn consistency(
         .consistency_proof(q.from, log.tree().len())
         .ok_or(Error::BadRequest("no such tree size"))?;
     Ok(Json(
-        json!({ "old_size": q.from, "proof": encode_proof(&proof), "checkpoint": log.checkpoint() }),
+        json!({ "old_size": q.from, "proof": encode_proof(&proof), "checkpoint": app.checkpoint(&log).await }),
     ))
 }
 
@@ -287,7 +288,7 @@ pub async fn full_log(State(app): State<Arc<App>>, who: Principal) -> Result<Jso
         format: FORMAT.into(),
         scope: Scope::Log,
         log_key: app.ledger.verifier().encode(),
-        checkpoint: log.checkpoint(),
+        checkpoint: app.checkpoint(&log).await,
         entries: rows
             .iter()
             .map(|r| BundleEntry {

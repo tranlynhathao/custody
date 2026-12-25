@@ -575,6 +575,7 @@ dependencies = [
  "clap",
  "custody-core",
  "custody-video",
+ "custody-witness",
  "deadpool-postgres",
  "ed25519-dalek",
  "futures",
@@ -606,6 +607,21 @@ dependencies = [
  "serde",
  "serde_json",
  "tract-onnx",
+]
+
+[[package]]
+name = "custody-witness"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "clap",
+ "custody-core",
+ "hex",
+ "rand 0.9.5",
+ "sha2 0.10.9",
+ "tokio",
 ]
 
 [[package]]

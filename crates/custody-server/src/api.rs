@@ -290,7 +290,7 @@ pub async fn item(
         })
         .collect();
     Ok(Json(
-        json!({ "item": item, "history": history, "checkpoint": log.checkpoint() }),
+        json!({ "item": item, "history": history, "checkpoint": app.checkpoint(&log).await }),
     ))
 }
 
