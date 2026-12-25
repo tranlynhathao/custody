@@ -48,6 +48,8 @@ pub struct Config {
     pub max_upload: u64,
     /// Address and verifier key of each witness that cosigns checkpoints.
     pub witnesses: Vec<(String, String)>,
+    /// How many of them must have signed what is exported; all when absent.
+    pub witness_quorum: Option<usize>,
 }
 
 pub struct App {
@@ -109,7 +111,7 @@ impl App {
             ledger,
             retention: config.retention,
             max_upload: config.max_upload,
-            witnesses: Witnesses::new(&config.witnesses)?,
+            witnesses: Witnesses::new(&config.witnesses, config.witness_quorum)?,
             uploading: Mutex::default(),
             media: tokio::sync::Semaphore::new(1),
         });
@@ -125,29 +127,29 @@ impl App {
         Ok(app)
     }
 
-    /// The checkpoint to hand out, cosigned where witnesses are configured.
-    pub async fn checkpoint(&self, log: &crate::ledger::Writer<'_>) -> String {
-        self.witnesses.checkpoint(log).await
-    }
-
     /// Shows the witnesses the newest tree now and then, so that little of the log is ever
     /// known to this service alone.
     pub async fn keep_witnessed(self: Arc<Self>, every: std::time::Duration) {
-        if self.witnesses.is_empty().await {
+        if self.witnesses.is_empty() {
             return;
         }
         loop {
-            match self.db.get().await {
-                Ok(db) => match self.ledger.writer(&db).await {
-                    Ok(log) => {
-                        self.checkpoint(&log).await;
-                    }
-                    Err(e) => tracing::error!("cannot read the log: {e}"),
-                },
-                Err(e) => tracing::error!("cannot reach the database: {e}"),
+            let mut turn = self.witnesses.turn().await;
+            match self.checkpoint_now().await {
+                Ok((note, size)) => {
+                    turn.sign(&self.ledger, &note, size).await;
+                }
+                Err(e) => tracing::error!("cannot read the log: {e}"),
             }
+            drop(turn);
             tokio::time::sleep(every).await;
         }
+    }
+
+    async fn checkpoint_now(&self) -> Result<(String, u64)> {
+        let db = self.db.get().await?;
+        let log = self.ledger.writer(&db).await?;
+        Ok((log.checkpoint(), log.tree().len()))
     }
 
     pub fn lock_upload(&self, id: &str) -> Result<UploadLock<'_>> {

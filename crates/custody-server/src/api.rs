@@ -273,6 +273,7 @@ pub async fn item(
     app.record_view(&who, &item.case, Some(&id), "history")
         .await?;
     let db = app.db.get().await?;
+    let mut turn = app.witnesses.turn().await;
     let log = app.ledger.writer(&db).await?;
     let size = log.tree().len();
     let rows = db
@@ -289,8 +290,11 @@ pub async fn item(
             json!({ "index": seq, "entry": Entry::decode(&data), "data": data, "proof": custody_core::bundle::encode_proof(&proof) })
         })
         .collect();
+    let note = log.checkpoint();
+    drop(log);
+    let checkpoint = turn.sign(&app.ledger, &note, size).await.0;
     Ok(Json(
-        json!({ "item": item, "history": history, "checkpoint": app.checkpoint(&log).await }),
+        json!({ "item": item, "history": history, "checkpoint": checkpoint }),
     ))
 }
 

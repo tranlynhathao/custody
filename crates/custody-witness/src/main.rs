@@ -22,6 +22,9 @@ struct Cli {
     /// Verifier key of a log to witness (the key or a file with it). Repeat for several.
     #[arg(long = "log", env = "WITNESS_LOG", required = true)]
     logs: Vec<String>,
+    /// Also write the witness's public key to this file.
+    #[arg(long, env = "WITNESS_PUBLISH")]
+    publish: Option<PathBuf>,
 }
 
 /// A 32-byte secret, created on first use and readable only by its owner.
@@ -60,6 +63,9 @@ async fn main() -> Result<()> {
     let witness = Witness::new(signer, logs, args.data.join("state"))?;
     let key = witness.verifier().encode();
     std::fs::write(args.data.join("witness.pub"), &key)?;
+    if let Some(path) = &args.publish {
+        std::fs::write(path, &key)?;
+    }
     println!("witness key: {key}");
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     println!("listening on {}", args.listen);

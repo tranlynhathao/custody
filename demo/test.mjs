@@ -2,6 +2,7 @@
 // the Rust binary and verify.js fail the same checks. Usage: node demo/test.mjs path/to/custody
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { cpSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -83,5 +84,19 @@ for (const folder of ["sample", "sample-log", "sample-rebuilt"]) {
     }
     compared++;
   }
+}
+// With a quorum, a witness that never signed is allowed for, and one signature is not two.
+const material = /^[^+]+\+[0-9a-f]{8}\+(.+)$/.exec(witness)[1];
+const name = "witness.example/away";
+const id = createHash("sha256").update(`${name}\n`).update(Buffer.from(material, "base64")).digest("hex").slice(0, 8);
+const stranger = `${name}+${id}+${material}`;
+for (const [quorum, expected] of [[1, []], [2, ["checkpoint.witnessed"]]]) {
+  const state = load("sample");
+  const dir = join(here, "sample");
+  const run = spawnSync(binary, ["verify", dir, "--json", "--key", key, "--witness", witness, "--witness", stranger, "--quorum", String(quorum)], { encoding: "utf8" });
+  const failed = (findings) => [...new Set(findings.filter((f) => f.status === "fail").map((f) => f.check))].sort();
+  const js = await verify(state.bundle, state.files, { pinnedKey: key, witnesses: [witness, stranger], quorum });
+  assert.deepEqual(failed(js.findings), failed(JSON.parse(run.stdout).findings), `quorum ${quorum}`);
+  compared++;
 }
 console.log(`${compared} bundles: both verifiers agree`);

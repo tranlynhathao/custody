@@ -120,6 +120,13 @@ impl Ledger {
         self.signer.verifier()
     }
 
+    /// The proof that the first `size` entries extend the first `old`. Do not call this while
+    /// holding the [`Writer`].
+    pub async fn consistency_proof(&self, old: u64, size: u64) -> Vec<Hash> {
+        let state = self.state.lock().await;
+        state.tree.consistency_proof(old, size).unwrap_or_default()
+    }
+
     /// Takes the write lock. Entries count only after [`Writer::commit`].
     pub async fn writer(&self, db: &Client) -> Result<Writer<'_>> {
         let mut state = self.state.lock().await;

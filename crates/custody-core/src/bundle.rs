@@ -142,8 +142,11 @@ pub struct Options<'a> {
     pub pinned_key: Option<&'a str>,
     /// A checkpoint the reader saw earlier or received from someone else.
     pub seen_checkpoint: Option<&'a str>,
-    /// Verifier keys of witnesses, each of which must have cosigned the checkpoint.
+    /// Verifier keys of witnesses, each of which must have cosigned the checkpoint, unless a
+    /// quorum is given.
     pub witnesses: &'a [String],
+    /// How many of the witnesses must have cosigned.
+    pub quorum: Option<usize>,
 }
 
 /// `contents` holds the digest of every file found in the bundle, by item, computed with the
@@ -187,7 +190,12 @@ pub fn verify(
     report.size = checkpoint.size;
     report.root = B64.encode(checkpoint.root);
 
-    check_witnesses(&bundle.checkpoint, options.witnesses, &mut report);
+    check_witnesses(
+        &bundle.checkpoint,
+        options.witnesses,
+        options.quorum,
+        &mut report,
+    );
     let histories = check_entries(bundle, &checkpoint, &mut report);
     check_seen(bundle, &key, &checkpoint, options, &mut report);
     check_histories(&histories, &mut report);
@@ -343,8 +351,16 @@ fn check_seen(
 
 /// The log's own key can sign any history. A witness signs only a history that extends the
 /// last one it saw, so asking for its signature shows that others were shown this log too.
-fn check_witnesses(note: &str, witnesses: &[String], report: &mut Report) {
-    for key in witnesses {
+fn check_witnesses(note: &str, witnesses: &[String], quorum: Option<usize>, report: &mut Report) {
+    // With a quorum, one witness that did not sign is worth knowing but not a failure by itself.
+    let missing = match quorum {
+        Some(_) => Status::Note,
+        None => Status::Fail,
+    };
+    // A witness named twice is one witness.
+    let distinct: BTreeSet<&str> = witnesses.iter().map(|k| k.trim()).collect();
+    let mut signed = 0;
+    for key in &distinct {
         match WitnessKey::parse(key) {
             Err(e) => report.add(
                 Status::Fail,
@@ -352,13 +368,16 @@ fn check_witnesses(note: &str, witnesses: &[String], report: &mut Report) {
                 format!("the witness key: {e}"),
             ),
             Ok(witness) => match witness.verify(note) {
-                Ok(time) => report.add(
-                    Status::Pass,
-                    "checkpoint.witnessed",
-                    format!("cosigned by {} at Unix time {time}", witness.name()),
-                ),
+                Ok(time) => {
+                    signed += 1;
+                    report.add(
+                        Status::Pass,
+                        "checkpoint.witnessed",
+                        format!("cosigned by {} at Unix time {time}", witness.name()),
+                    );
+                }
                 Err(_) => report.add(
-                    Status::Fail,
+                    missing,
                     "checkpoint.witnessed",
                     format!(
                         "no valid cosignature from {}: the witness has not seen this log",
@@ -367,6 +386,18 @@ fn check_witnesses(note: &str, witnesses: &[String], report: &mut Report) {
                 ),
             },
         }
+    }
+    if let Some(needed) = quorum {
+        let status = match needed > 0 && signed >= needed {
+            true => Status::Pass,
+            false => Status::Fail,
+        };
+        let of = distinct.len();
+        report.add(
+            status,
+            "checkpoint.witnessed",
+            format!("{signed} of {of} witnesses cosigned and {needed} are required"),
+        );
     }
 }
 

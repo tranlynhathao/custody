@@ -91,6 +91,7 @@ pub async fn create(
     ids.sort();
     ids.dedup();
     let export_id = crate::new_id();
+    let mut turn = app.witnesses.turn().await;
     let mut db = app.db.get().await?;
     let mut log = app.ledger.writer(&db).await?;
     let tx = db.transaction().await?;
@@ -148,13 +149,23 @@ pub async fn create(
             })
         })
         .collect();
+    let note = log.checkpoint();
+    drop(log);
+    // What leaves for a court carries the signatures of others, over every line in it.
+    let checkpoint =
+        turn.sign_by_quorum(&app.ledger, &note, size)
+            .await
+            .ok_or(Error::Unavailable(
+                "too few witnesses have signed the log: nothing was handed out",
+            ))?;
+    drop(turn);
     let bundle = Bundle {
         format: FORMAT.into(),
         scope: Scope::Export {
             export_id: export_id.clone(),
         },
         log_key: app.ledger.verifier().encode(),
-        checkpoint: app.checkpoint(&log).await,
+        checkpoint,
         entries: lines.into_values().collect(),
         items,
         consistency,
@@ -246,10 +257,9 @@ pub async fn download(
 }
 
 pub async fn checkpoint(State(app): State<Arc<App>>, _who: Principal) -> Result<String> {
-    let db = app.db.get().await?;
-    let log = app.ledger.writer(&db).await?;
-    let note = app.checkpoint(&log).await;
-    Ok(note)
+    let mut turn = app.witnesses.turn().await;
+    let (note, size) = app.checkpoint_now().await?;
+    Ok(turn.sign(&app.ledger, &note, size).await.0)
 }
 
 #[derive(Deserialize)]
@@ -262,14 +272,15 @@ pub async fn consistency(
     _who: Principal,
     Query(q): Query<From>,
 ) -> Result<Json<Value>> {
-    let db = app.db.get().await?;
-    let log = app.ledger.writer(&db).await?;
-    let proof = log
-        .tree()
-        .consistency_proof(q.from, log.tree().len())
-        .ok_or(Error::BadRequest("no such tree size"))?;
+    let mut turn = app.witnesses.turn().await;
+    let (note, size) = app.checkpoint_now().await?;
+    if q.from > size {
+        return Err(Error::BadRequest("no such tree size"));
+    }
+    let proof = app.ledger.consistency_proof(q.from, size).await;
+    let checkpoint = turn.sign(&app.ledger, &note, size).await.0;
     Ok(Json(
-        json!({ "old_size": q.from, "proof": encode_proof(&proof), "checkpoint": app.checkpoint(&log).await }),
+        json!({ "old_size": q.from, "proof": encode_proof(&proof), "checkpoint": checkpoint }),
     ))
 }
 
@@ -279,16 +290,19 @@ pub async fn full_log(State(app): State<Arc<App>>, who: Principal) -> Result<Jso
         return Err(Error::Forbidden);
     }
     app.record_view(&who, "", None, "log").await?;
+    let mut turn = app.witnesses.turn().await;
     let db = app.db.get().await?;
     let log = app.ledger.writer(&db).await?;
     let rows = db
         .query("SELECT seq, data FROM log ORDER BY seq", &[])
         .await?;
+    let (note, size) = (log.checkpoint(), log.tree().len());
+    drop(log);
     Ok(Json(Bundle {
         format: FORMAT.into(),
         scope: Scope::Log,
         log_key: app.ledger.verifier().encode(),
-        checkpoint: app.checkpoint(&log).await,
+        checkpoint: turn.sign(&app.ledger, &note, size).await.0,
         entries: rows
             .iter()
             .map(|r| BundleEntry {

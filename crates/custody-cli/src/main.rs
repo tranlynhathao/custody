@@ -27,6 +27,9 @@ enum Command {
         /// with it). Repeat to require several.
         #[arg(long)]
         witness: Vec<String>,
+        /// Require this many of the witnesses instead of every one.
+        #[arg(long, requires = "witness")]
+        quorum: Option<usize>,
         /// A checkpoint saved earlier: the bundle's log must extend it.
         #[arg(long)]
         seen: Option<PathBuf>,
@@ -139,6 +142,7 @@ fn run(cli: Cli) -> Result<bool> {
             bundle: dir,
             key,
             witness,
+            quorum,
             seen,
             save_checkpoint,
             json,
@@ -163,6 +167,7 @@ fn run(cli: Cli) -> Result<bool> {
                     pinned_key: key.as_deref(),
                     seen_checkpoint: seen.as_deref(),
                     witnesses: &witnesses,
+                    quorum,
                 },
             );
             if json {

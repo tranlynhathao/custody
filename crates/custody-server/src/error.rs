@@ -16,6 +16,8 @@ pub enum Error {
     Conflict(&'static str),
     #[error("another request is writing to this upload")]
     Locked,
+    #[error("{0}")]
+    Unavailable(&'static str),
     #[error("larger than allowed")]
     TooLarge,
     #[error("the stored file does not match the log: {0}")]
@@ -48,6 +50,7 @@ impl IntoResponse for Error {
             Error::Conflict(_) => StatusCode::CONFLICT,
             Error::Locked => StatusCode::LOCKED,
             Error::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Error::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Error::Integrity(_) | Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let message = match &self {

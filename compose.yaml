@@ -1,5 +1,7 @@
 # For trying the service on one machine: it accepts tokens of the built-in test issuer
-# and listens on the loopback interface only.
+# and listens on the loopback interface only. The witness here shares the machine and its
+# administrator with the service, which shows how it works and protects against nothing: a real
+# one runs elsewhere, under someone else.
 services:
   postgres:
     image: postgres:16-alpine
@@ -27,9 +29,28 @@ services:
       seaweedfs: { condition: service_healthy }
     command: --retry 30 --retry-delay 2 --retry-all-errors -sf -X PUT http://seaweedfs:8333/custody
 
+  # Writes the log's public key where the witness can read it, without giving it the private one.
+  keys:
+    build: .
+    command: [keys, --public, /public]
+    volumes: [keys:/var/lib/custody, public:/public]
+
+  witness:
+    build: .
+    depends_on:
+      keys: { condition: service_completed_successfully }
+    entrypoint: [custody-witness]
+    command: [--log, /public/log.pub, --publish, /public/witness.pub, --data, /var/lib/witness, --listen, "0.0.0.0:8090"]
+    volumes: [witness:/var/lib/witness, public:/public]
+    healthcheck:
+      test: [CMD, test, -s, /public/witness.pub]
+      interval: 1s
+      retries: 30
+
   custody:
     build: .
     depends_on:
+      witness: { condition: service_healthy }
       postgres: { condition: service_healthy }
       bucket: { condition: service_completed_successfully }
     environment:
@@ -40,10 +61,13 @@ services:
       AWS_REGION: us-east-1
       AWS_ACCESS_KEY_ID: local
       AWS_SECRET_ACCESS_KEY: local
-    volumes: [keys:/var/lib/custody]
+      CUSTODY_WITNESS: http://witness:8090 /public/witness.pub
+    volumes: [keys:/var/lib/custody, public:/public]
     ports: ["127.0.0.1:8080:8080"]
 
 volumes:
   postgres:
   seaweedfs:
   keys:
+  public:
+  witness:

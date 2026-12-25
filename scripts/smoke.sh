@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Against a running `docker compose up`: upload a video, wait for its preview (made by ffmpeg in
-# its jail), export it, verify the bundle offline.
+# its jail), export it, verify the bundle and the witness's signature offline.
 set -euo pipefail
 
 url=${CUSTODY_URL:-http://127.0.0.1:8080}
@@ -36,4 +36,5 @@ api "$url/api/exports/$export_id/bundle.tar" | tar -x -C "$work/bundle"
 cmp "$work/footage.mp4" "$work/bundle/content/$item"
 
 docker compose exec -T custody cat /var/lib/custody/log.pub >"$work/log.pub"
-cargo run -q -p custody-cli -- verify "$work/bundle" --key "$work/log.pub"
+docker compose exec -T custody cat /public/witness.pub >"$work/witness.pub"
+cargo run -q -p custody-cli -- verify "$work/bundle" --key "$work/log.pub" --witness "$work/witness.pub"

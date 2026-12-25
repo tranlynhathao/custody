@@ -197,7 +197,7 @@ export async function contentRoot(data, chunkSize) {
 const fileRecord = (history) => history?.find(({ e }) => e.event.file)?.e.event.file;
 
 /** `files` is a Map from item id to the bytes found under content/. */
-export async function verify(bundle, files, { pinnedKey, seen, witnesses = [] } = {}) {
+export async function verify(bundle, files, { pinnedKey, seen, witnesses = [], quorum } = {}) {
   const findings = [];
   const add = (status, check, detail) => findings.push({ status, check, detail });
   const check = (ok, name, pass, fail) => add(ok ? "pass" : "fail", name, ok ? pass : fail);
@@ -217,7 +217,11 @@ export async function verify(bundle, files, { pinnedKey, seen, witnesses = [] } 
     return done();
   }
   add("pass", "checkpoint.signature", `signed by ${key.name}, ${now.size} entries`);
-  for (const encoded of witnesses) {
+  // With a quorum, one witness that did not sign is worth knowing but not a failure by itself.
+  const missing = quorum === undefined ? "fail" : "note";
+  const distinct = [...new Set(witnesses.map((k) => k.trim()))];
+  let signed = 0;
+  for (const encoded of distinct) {
     let witness;
     try {
       witness = await parseKey(encoded, WITNESS);
@@ -227,10 +231,14 @@ export async function verify(bundle, files, { pinnedKey, seen, witnesses = [] } 
     }
     try {
       const time = await openCosignature(bundle.checkpoint, witness);
+      signed += 1;
       add("pass", "checkpoint.witnessed", `cosigned by ${witness.name} at Unix time ${time}`);
     } catch {
-      add("fail", "checkpoint.witnessed", `no valid cosignature from ${witness.name}: the witness has not seen this log`);
+      add(missing, "checkpoint.witnessed", `no valid cosignature from ${witness.name}: the witness has not seen this log`);
     }
+  }
+  if (quorum !== undefined) {
+    add(quorum > 0 && signed >= quorum ? "pass" : "fail", "checkpoint.witnessed", `${signed} of ${distinct.length} witnesses cosigned and ${quorum} are required`);
   }
   const isLog = bundle.scope.kind === "log";
 

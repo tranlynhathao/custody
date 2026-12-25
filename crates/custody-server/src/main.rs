@@ -21,6 +21,15 @@ struct Cli {
 enum Command {
     /// Run the service.
     Serve(Box<Serve>),
+    /// Create the log key if there is none and write the public key where a witness can read it.
+    Keys {
+        #[arg(long, env = "CUSTODY_DATA", default_value = "data")]
+        data: PathBuf,
+        #[arg(long, env = "CUSTODY_ORIGIN", default_value = "custody.example/log")]
+        origin: String,
+        #[arg(long)]
+        public: PathBuf,
+    },
     /// Print a sign-in token from the local test issuer. Not for real use.
     DevToken {
         #[arg(long, env = "CUSTODY_DATA", default_value = "data")]
@@ -65,6 +74,9 @@ struct Serve {
     /// A witness that cosigns checkpoints, as `URL VERIFIER_KEY`. Repeat for several.
     #[arg(long = "witness", env = "CUSTODY_WITNESS")]
     witnesses: Vec<String>,
+    /// How many witnesses must have signed what is exported; all of them unless given.
+    #[arg(long, env = "CUSTODY_WITNESS_QUORUM")]
+    witness_quorum: Option<usize>,
 }
 
 /// A 32-byte secret, created on first use and readable only by its owner.
@@ -127,7 +139,13 @@ async fn serve(args: Serve) -> Result<()> {
             let (url, key) = w
                 .split_once(' ')
                 .context("a witness is `URL VERIFIER_KEY`")?;
-            Ok((url.to_string(), key.trim().to_string()))
+            // The key itself, or a file that holds it.
+            let key = key.trim();
+            let key = match Path::new(key).is_file() {
+                true => std::fs::read_to_string(key)?.trim().to_string(),
+                false => key.to_string(),
+            };
+            Ok((url.to_string(), key))
         })
         .collect::<Result<Vec<_>>>()?;
     tracing::info!("log key: {}", signer.verifier().encode());
@@ -142,6 +160,7 @@ async fn serve(args: Serve) -> Result<()> {
         retention,
         max_upload: args.max_upload,
         witnesses,
+        witness_quorum: args.witness_quorum,
     })
     .await?;
     tokio::spawn(
@@ -164,6 +183,15 @@ async fn main() -> Result<()> {
         Command::Serve(args) => {
             tracing_subscriber::fmt().init();
             serve(*args).await
+        }
+        Command::Keys {
+            data,
+            origin,
+            public,
+        } => {
+            let signer = NoteSigner::new(&origin, seed(&data.join("log.key"))?)?;
+            std::fs::write(public.join("log.pub"), signer.verifier().encode())?;
+            Ok(())
         }
         Command::DevToken {
             data,
