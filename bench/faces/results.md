@@ -1,13 +1,16 @@
-500 images, 830 faces. Machine: arm64, Darwin 25.6.0.
+Chosen on 500 images, measured on 500 others. A face counts as left visible when less than 80 % of its annotated box is pixelated; areas have a 15 % margin.
+The two right columns are the average share of the whole picture. Heads turned away are not annotated as faces, so hiding one counts in them.
 
-Left visible = less than 80 % of the annotated box pixelated (margin 15 %).
-Times are wall clock on a busy machine: they compare the two searches and are not a benchmark.
+| Rule | all (830) | under 32 px (38) | 32 to 95 px (230) | 96 px and over (562) | Hidden that is no annotated face | Hidden in all |
+|---|---|---|---|---|---|---|
+| Faces only, as before | 11.4 % | 44.7 % | 7.0 % | 11.0 % | 6.1 % | 22.0 % |
+| Faces and heads, YOLOX-nano, best within +5% | 7.0 % | 44.7 % | 5.2 % | 5.2 % | 10.4 % | 27.6 % |
+| Faces and heads, YOLOX-tiny, best within +5% | 6.6 % | 36.8 % | 4.8 % | 5.3 % | 10.9 % | 28.0 % |
+| Faces and heads, YOLOX-s, best within +5% | 5.7 % | 18.4 % | 4.3 % | 5.3 % | 10.8 % | 28.0 % |
+| Best within +2% | 9.9 % | 42.1 % | 5.7 % | 9.4 % | 7.1 % | 23.3 % |
+| Best within +10% | 4.3 % | 26.3 % | 2.2 % | 3.7 % | 15.9 % | 33.6 % |
+| Best within +20% | 4.1 % | 18.4 % | 1.7 % | 4.1 % | 18.7 % | 36.6 % |
+| **Chosen** | 5.7 % | 18.4 % | 4.3 % | 5.3 % | 10.8 % | 28.0 % |
 
-| Search | Threshold | all | under 32 px | 32 to 95 px | 96 px and over | Areas per image | ms per image |
-|---|---|---|---|---|---|---|---|
-| whole | 0.3 | 13.4 % of 830 | 68.4 % of 38 | 13.5 % of 230 | 9.6 % of 562 | 2.5 | 311 |
-| whole | 0.5 | 17.2 % of 830 | 71.1 % of 38 | 21.3 % of 230 | 11.9 % of 562 | 1.8 | 311 |
-| whole | 0.7 | 22.2 % of 830 | 78.9 % of 38 | 28.7 % of 230 | 15.7 % of 562 | 1.5 | 311 |
-| tiled | 0.3 | 11.3 % of 830 | 47.4 % of 38 | 6.5 % of 230 | 10.9 % of 562 | 3.7 | 1669 |
-| tiled | 0.5 | 15.4 % of 830 | 57.9 % of 38 | 14.3 % of 230 | 13.0 % of 562 | 2.5 | 1669 |
-| tiled | 0.7 | 20.4 % of 830 | 65.8 % of 38 | 20.4 % of 230 | 17.3 % of 562 | 1.9 | 1669 |
+Chosen rule: `{"model": "s", "person": 0.2, "only_without_face": false, "closer": true, "face": 0.3, "tall": 0.24, "wide": 0.9, "ratio": 0.8}`.
+Rules tried: 2308. The budget of a rule is how much more of the picture it may hide than faces alone do on the choosing set (5.4 %). Median time per image on the machine that ran the detectors (one core each): faces 1096 ms, nano 122 ms, tiny 246 ms, s 934 ms.

@@ -1,6 +1,5 @@
 //! Detections of successive frames joined into tracks: what a person reviews and corrects.
 
-use crate::detect::Face;
 use crate::Rect;
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +17,9 @@ pub struct Track {
     /// A person switches off an area that is not a face, or that may be shown.
     pub on: bool,
     pub keys: Vec<Key>,
+    /// The head of a person who was found, kept hidden whether or not a face is seen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub person: bool,
 }
 
 /// The areas to hide in one video.
@@ -105,24 +107,40 @@ impl Regions {
     }
 }
 
-/// A track not seen for this long is over.
-const LOST_AFTER: f32 = 1.0;
+/// A face not seen for this long is over, and so is a person, who is found more steadily and
+/// whose longer absence is worth bridging.
+const FACE_LOST_AFTER: f32 = 1.0;
+const PERSON_LOST_AFTER: f32 = 2.0;
 
-#[derive(Default)]
+/// Boxes of successive frames joined into tracks by how much they overlap.
 pub struct Tracker {
     tracks: Vec<Track>,
+    lost_after: f32,
+}
+
+impl Default for Tracker {
+    fn default() -> Self {
+        Self::new(FACE_LOST_AFTER)
+    }
 }
 
 impl Tracker {
-    /// Frames must come in order of time.
-    pub fn push(&mut self, t: f32, faces: &[Face]) {
+    pub fn new(lost_after: f32) -> Self {
+        Self {
+            tracks: Vec::new(),
+            lost_after,
+        }
+    }
+
+    /// Frames must come in order of time. Returns the track each box went to.
+    pub fn push(&mut self, t: f32, boxes: &[Rect]) -> Vec<usize> {
         let mut pairs = Vec::new();
         for (i, track) in self.tracks.iter().enumerate() {
-            let Some(last) = track.keys.last().filter(|k| t - k.t <= LOST_AFTER) else {
+            let Some(last) = track.keys.last().filter(|k| t - k.t <= self.lost_after) else {
                 continue;
             };
-            for (j, face) in faces.iter().enumerate() {
-                let overlap = last.rect.grown(0.25).iou(&face.rect.grown(0.25));
+            for (j, rect) in boxes.iter().enumerate() {
+                let overlap = last.rect.grown(0.25).iou(&rect.grown(0.25));
                 if overlap > 0.2 {
                     pairs.push((overlap, i, j));
                 }
@@ -130,26 +148,30 @@ impl Tracker {
         }
         pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
         let mut used_tracks = vec![false; self.tracks.len()];
-        let mut used_faces = vec![false; faces.len()];
+        let mut went_to = vec![None; boxes.len()];
         for (_, i, j) in pairs {
-            if !used_tracks[i] && !used_faces[j] {
-                (used_tracks[i], used_faces[j]) = (true, true);
-                self.tracks[i].keys.push(Key {
-                    t,
-                    rect: faces[j].rect,
-                });
+            if !used_tracks[i] && went_to[j].is_none() {
+                used_tracks[i] = true;
+                went_to[j] = Some(i);
+                self.tracks[i].keys.push(Key { t, rect: boxes[j] });
             }
         }
-        for (face, used) in faces.iter().zip(used_faces) {
-            if !used {
-                let id = self.tracks.len() as u32 + 1;
-                self.tracks.push(Track {
-                    id,
-                    on: true,
-                    keys: vec![Key { t, rect: face.rect }],
-                });
-            }
-        }
+        boxes
+            .iter()
+            .zip(went_to)
+            .map(|(&rect, to)| {
+                to.unwrap_or_else(|| {
+                    let id = self.tracks.len() as u32 + 1;
+                    self.tracks.push(Track {
+                        id,
+                        on: true,
+                        keys: vec![Key { t, rect }],
+                        person: false,
+                    });
+                    self.tracks.len() - 1
+                })
+            })
+            .collect()
     }
 
     pub fn finish(self) -> Regions {
@@ -160,19 +182,136 @@ impl Tracker {
     }
 }
 
+/// A person in one frame: their box, and where their head should be in it.
+#[derive(Clone, Copy, Debug)]
+pub struct Body {
+    pub rect: Rect,
+    pub head: Rect,
+}
+
+/// What was found in one frame.
+#[derive(Clone, Debug, Default)]
+pub struct Seen {
+    pub t: f32,
+    pub faces: Vec<Rect>,
+    pub people: Vec<Body>,
+}
+
+/// Is the middle of this face where the head of this person should be?
+fn belongs(face: &Rect, body: &Rect) -> bool {
+    let (x, y) = (face.x + face.w / 2.0, face.y + face.h / 2.0);
+    (body.x..=body.x + body.w).contains(&x)
+        && (body.y - 0.1 * body.h..=body.y + 0.45 * body.h).contains(&y)
+}
+
+/// The smallest box around both.
+pub fn around(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    Rect {
+        x,
+        y,
+        w: (a.x + a.w).max(b.x + b.w) - x,
+        h: (a.y + a.h).max(b.y + b.h) - y,
+    }
+}
+
+/// The areas to hide in a video, from everything seen in it. Faces are followed by themselves.
+/// Every person also has their head hidden for as long as they are followed; where their face was
+/// seen once, the place it had in their box is used for the frames before and after in which it is
+/// not.
+pub fn join(frames: &[Seen]) -> Regions {
+    let mut faces = Tracker::new(FACE_LOST_AFTER);
+    let mut people = Tracker::new(PERSON_LOST_AFTER);
+    // For each person followed: in which frames, as which body, with which face.
+    let mut sightings: Vec<Vec<(f32, Body, Option<Rect>)>> = Vec::new();
+    for frame in frames {
+        faces.push(frame.t, &frame.faces);
+        let boxes: Vec<Rect> = frame.people.iter().map(|b| b.rect).collect();
+        let went_to = people.push(frame.t, &boxes);
+
+        // Each face to the one person whose head it is nearest.
+        let mut owned: Vec<Option<(f32, Rect)>> = vec![None; frame.people.len()];
+        for face in &frame.faces {
+            let apart = |b: &Body| {
+                (face.x + face.w / 2.0 - b.head.x - b.head.w / 2.0)
+                    .hypot(face.y + face.h / 2.0 - b.head.y - b.head.h / 2.0)
+            };
+            let nearest = frame
+                .people
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| belongs(face, &b.rect))
+                .min_by(|a, b| apart(a.1).total_cmp(&apart(b.1)));
+            if let Some((i, body)) = nearest {
+                let far = apart(body);
+                if owned[i].is_none_or(|(d, _)| far < d) {
+                    owned[i] = Some((far, *face));
+                }
+            }
+        }
+        for ((body, track), face) in frame.people.iter().zip(went_to).zip(owned) {
+            if track == sightings.len() {
+                sightings.push(Vec::new());
+            }
+            sightings[track].push((frame.t, *body, face.map(|(_, f)| f)));
+        }
+    }
+
+    let mut regions = faces.finish();
+    for seen in sightings {
+        // Where the face was in the box, whenever it was seen.
+        let places: Vec<(f32, [f32; 4])> = seen
+            .iter()
+            .filter_map(|(t, body, face)| {
+                let (f, b) = ((*face)?, body.rect);
+                let place = [(f.x - b.x) / b.w, (f.y - b.y) / b.h, f.w / b.w, f.h / b.h];
+                Some((*t, place))
+            })
+            .collect();
+        let keys = seen
+            .iter()
+            .map(|&(t, body, face)| {
+                let nearest = places
+                    .iter()
+                    .min_by(|a, b| (a.0 - t).abs().total_cmp(&(b.0 - t).abs()));
+                let rect = match (face, nearest) {
+                    (None, Some(&(_, [x, y, w, h]))) => {
+                        let b = body.rect;
+                        let left = (b.x + x * b.w).clamp(0.0, 1.0);
+                        let top = (b.y + y * b.h).clamp(0.0, 1.0);
+                        let placed = Rect {
+                            x: left,
+                            y: top,
+                            w: (w * b.w).min(1.0 - left),
+                            h: (h * b.h).min(1.0 - top),
+                        };
+                        around(body.head, placed)
+                    }
+                    _ => body.head,
+                };
+                Key { t, rect }
+            })
+            .collect();
+        regions.tracks.push(Track {
+            id: regions.tracks.len() as u32 + 1,
+            on: true,
+            keys,
+            person: true,
+        });
+    }
+    regions
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn face(x: f32) -> Face {
-        Face {
-            rect: Rect {
-                x,
-                y: 0.4,
-                w: 0.1,
-                h: 0.2,
-            },
-            score: 0.9,
+    fn face(x: f32) -> Rect {
+        Rect {
+            x,
+            y: 0.4,
+            w: 0.1,
+            h: 0.2,
         }
     }
 
@@ -206,5 +345,69 @@ mod tests {
         let mut regions = tracker.finish();
         regions.tracks[0].on = false;
         assert_eq!(regions.at(0.0).count(), 0);
+    }
+
+    fn body(x: f32) -> Body {
+        let rect = Rect {
+            x,
+            y: 0.2,
+            w: 0.2,
+            h: 0.7,
+        };
+        Body {
+            rect,
+            head: Rect {
+                x: x + 0.05,
+                y: 0.2,
+                w: 0.1,
+                h: 0.15,
+            },
+        }
+    }
+
+    #[test]
+    fn a_face_seen_once_stays_hidden_before_and_after_while_the_person_is_there() {
+        // A person walks across; for one frame the face shows, to the right of where a head
+        // is looked for.
+        let frames: Vec<Seen> = (0..30)
+            .map(|n| {
+                let x = 0.1 + 0.02 * n as f32;
+                let face = Rect {
+                    x: x + 0.13,
+                    y: 0.25,
+                    w: 0.06,
+                    h: 0.1,
+                };
+                Seen {
+                    t: n as f32 * 0.1,
+                    faces: if n == 15 { vec![face] } else { vec![] },
+                    people: vec![body(x)],
+                }
+            })
+            .collect();
+        let regions = join(&frames);
+        assert_eq!(regions.check(), Ok(()));
+        for n in 0..30 {
+            let x = 0.1 + 0.02 * n as f32;
+            let (cx, cy) = (x + 0.16, 0.3);
+            assert!(
+                regions
+                    .at(n as f32 * 0.1)
+                    .any(|r| (r.x..=r.x + r.w).contains(&cx) && (r.y..=r.y + r.h).contains(&cy)),
+                "frame {n}: the face is not hidden"
+            );
+        }
+        assert_eq!(regions.tracks.iter().filter(|t| t.person).count(), 1);
+    }
+
+    #[test]
+    fn a_person_without_any_face_still_has_the_head_hidden() {
+        let frames = [Seen {
+            t: 0.0,
+            faces: vec![],
+            people: vec![body(0.3)],
+        }];
+        let regions = join(&frames);
+        assert_eq!(regions.at(0.0).collect::<Vec<_>>(), [body(0.3).head]);
     }
 }

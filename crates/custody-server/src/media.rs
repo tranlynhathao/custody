@@ -7,6 +7,7 @@ use crate::ledger::{now, Draft};
 use crate::policy::Action;
 use crate::store::{root_of, CHUNK};
 use crate::App;
+use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -16,6 +17,7 @@ use custody_core::entry::{Entry, Event, FileRecord};
 use custody_core::merkle::leaf_hash;
 use custody_video::detect::{self, Detector};
 use custody_video::ffmpeg::{self, Limits};
+use custody_video::person::PersonDetector;
 use custody_video::redact;
 use custody_video::track::Regions;
 use futures::StreamExt;
@@ -254,6 +256,7 @@ impl App {
             redact::find_faces(
                 &source,
                 &Detector::new(detect::THRESHOLD, true)?,
+                Some(&PersonDetector::shipped()?),
                 Limits::default(),
             )
         })
@@ -460,13 +463,22 @@ impl App {
     }
 }
 
+/// The reviewed areas of a long video are larger than the usual limit of a request.
+const MOST_AREAS: usize = 32 << 20;
+
 pub async fn save_regions(
     State(app): State<Arc<App>>,
     who: Principal,
     Path(id): Path<String>,
-    Json(regions): Json<Regions>,
+    body: Body,
 ) -> Result<StatusCode> {
+    // Who may do this is settled before any of the body is taken in.
     let item = app.item(&who, &id, Action::Redact).await?;
+    let body = axum::body::to_bytes(body, MOST_AREAS)
+        .await
+        .map_err(|_| Error::TooLarge)?;
+    let regions: Regions = serde_json::from_slice(&body)
+        .map_err(|_| Error::BadRequest("the areas are not as expected"))?;
     regions.check().map_err(Error::BadRequest)?;
     let text = serde_json::to_string(&regions)?;
     let sha256 = hex::encode(Sha256::digest(text.as_bytes()));
