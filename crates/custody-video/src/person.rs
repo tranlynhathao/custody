@@ -1,7 +1,9 @@
-//! People, found by YOLOX (Apache-2.0, from Megvii) run with tract. A person whose face the face
-//! detector does not see still has a head, and [`head`] says where it is likely to be.
+//! People, screens and vehicles, found by YOLOX (Apache-2.0, from Megvii) run with tract. A
+//! person whose face the face detector does not see still has a head, and [`head`] says where it
+//! is likely to be.
 
 use crate::detect::Image;
+use crate::net::Net;
 use crate::Rect;
 use anyhow::{ensure, Result};
 use tract_onnx::prelude::*;
@@ -31,7 +33,12 @@ pub fn head(person: Rect, width: usize, height: usize) -> Rect {
     }
 }
 
-/// Of the 80 classes of COCO, the first is a person.
+/// Of the 80 classes of COCO, those of each kind of thing that is looked for.
+pub const PEOPLE: &[usize] = &[0];
+/// Television, laptop, telephone.
+pub const SCREENS: &[usize] = &[62, 63, 67];
+/// Car, motorcycle, bus, truck.
+pub const VEHICLES: &[usize] = &[2, 3, 5, 7];
 const CLASSES: usize = 80;
 const STRIDES: [usize; 3] = [8, 16, 32];
 
@@ -42,7 +49,8 @@ pub struct Person {
 }
 
 pub struct PersonDetector {
-    model: TypedRunnableModel<TypedModel>,
+    net: Net,
+    /// The side of the square input.
     side: usize,
     pub threshold: f32,
 }
@@ -54,19 +62,26 @@ impl PersonDetector {
 
     /// `side` is the square input of the network: 416 for the nano and tiny models, 640 above.
     pub fn new(model: &[u8], side: usize, threshold: f32) -> Result<Self> {
-        let model = tract_onnx::onnx()
-            .model_for_read(&mut &model[..])?
-            .with_input_fact(0, f32::fact([1, 3, side, side]).into())?
-            .into_optimized()?
-            .into_runnable()?;
         Ok(Self {
-            model,
+            net: Net::new(model.to_vec(), side, side)?,
             side,
             threshold,
         })
     }
 
     pub fn detect(&self, image: Image) -> Result<Vec<Person>> {
+        Ok(self
+            .detect_kinds(image, &[(PEOPLE, self.threshold)])?
+            .remove(0))
+    }
+
+    /// One look at the image for several kinds of thing: for each kind, a list of classes and the
+    /// score from which one of them counts.
+    pub fn detect_kinds(
+        &self,
+        image: Image,
+        kinds: &[(&[usize], f32)],
+    ) -> Result<Vec<Vec<Person>>> {
         ensure!(
             image.data.len() == image.width * image.height * 3
                 && image.width > 1
@@ -78,7 +93,9 @@ impl PersonDetector {
         let inner_w = ((image.width as f32 * scale) as usize).min(side);
         let inner_h = ((image.height as f32 * scale) as usize).min(side);
         // The network was trained with the picture in the top left corner and grey around it.
-        let mut input = vec![114f32; 3 * side * side];
+        let (wide, tall) = (side, side);
+        let plan = self.net.plan(wide, tall)?;
+        let mut input = vec![114f32; 3 * wide * tall];
         for y in 0..inner_h {
             let fy = ((y as f32 + 0.5) / scale - 0.5).clamp(0.0, image.height as f32 - 1.0);
             let (y0, wy) = (fy as usize, fy.fract());
@@ -93,23 +110,30 @@ impl PersonDetector {
                 for c in 0..3 {
                     let upper = at(x0, y0, c) * (1.0 - wx) + at(x1, y0, c) * wx;
                     let lower = at(x0, y1, c) * (1.0 - wx) + at(x1, y1, c) * wx;
-                    input[c * side * side + y * side + x] = upper * (1.0 - wy) + lower * wy;
+                    input[c * wide * tall + y * wide + x] = upper * (1.0 - wy) + lower * wy;
                 }
             }
         }
-        let tensor = Tensor::from_shape(&[1, 3, side, side], &input)?;
-        let outputs = self.model.run(tvec!(tensor.into()))?;
+        let tensor = Tensor::from_shape(&[1, 3, tall, wide], &input)?;
+        let outputs = plan.run(tvec!(tensor.into()))?;
         // One row for each cell of each grid: x, y, width, height, objectness, 80 classes.
         let rows = outputs[0].as_slice::<f32>()?;
-        let cells: usize = STRIDES.iter().map(|s| (side / s).pow(2)).sum();
+        let cells: usize = STRIDES.iter().map(|s| (wide / s) * (tall / s)).sum();
         ensure!(rows.len() == cells * (5 + CLASSES), "not a YOLOX network");
         let mut rows = rows.chunks_exact(5 + CLASSES);
-        let mut people = Vec::new();
+        let mut found: Vec<Vec<Person>> = vec![Vec::new(); kinds.len()];
         for stride in STRIDES {
-            let columns = side / stride;
-            for (i, row) in rows.by_ref().take(columns * columns).enumerate() {
-                let score = row[4] * row[5];
-                if score < self.threshold {
+            let columns = wide / stride;
+            for (i, row) in rows.by_ref().take(columns * (tall / stride)).enumerate() {
+                let scores = kinds.iter().map(|(classes, _)| {
+                    row[4] * classes.iter().map(|&c| row[5 + c]).fold(0.0, f32::max)
+                });
+                let scores: Vec<f32> = scores.collect();
+                if scores
+                    .iter()
+                    .zip(kinds)
+                    .all(|(&score, kind)| score < kind.1)
+                {
                     continue;
                 }
                 let s = stride as f32;
@@ -126,18 +150,28 @@ impl PersonDetector {
                     w: ((cx + w / 2.0) / across).clamp(0.0, 1.0) - x0,
                     h: ((cy + h / 2.0) / down).clamp(0.0, 1.0) - y0,
                 };
-                if rect.is_valid() {
-                    people.push(Person { rect, score });
+                if !rect.is_valid() {
+                    continue;
+                }
+                for ((list, &score), kind) in found.iter_mut().zip(&scores).zip(kinds) {
+                    if score >= kind.1 {
+                        list.push(Person { rect, score });
+                    }
                 }
             }
         }
-        people.sort_by(|a, b| b.score.total_cmp(&a.score));
-        let mut kept: Vec<Person> = Vec::new();
-        for person in people {
-            if kept.iter().all(|k| k.rect.iou(&person.rect) <= 0.5) {
-                kept.push(person);
-            }
-        }
-        Ok(kept)
+        Ok(found.into_iter().map(distinct).collect())
     }
+}
+
+/// Of boxes that overlap, the surest.
+fn distinct(mut found: Vec<Person>) -> Vec<Person> {
+    found.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let mut kept: Vec<Person> = Vec::new();
+    for one in found {
+        if kept.iter().all(|k| k.rect.iou(&one.rect) <= 0.5) {
+            kept.push(one);
+        }
+    }
+    kept
 }

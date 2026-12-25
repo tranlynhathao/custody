@@ -6,7 +6,7 @@
 use custody_video::detect::{Detector, THRESHOLD};
 use custody_video::ffmpeg::Limits;
 use custody_video::person::PersonDetector;
-use custody_video::redact::{find_faces, Search, MARGIN};
+use custody_video::redact::{find_faces, Also, Search, MARGIN};
 use custody_video::track::Regions;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -120,7 +120,15 @@ fn the_people_in_the_demo_footage_are_hidden() {
         ("camera shaken", &shaking, &shaken_truth, Some(&people), now),
     ] {
         let started = Instant::now();
-        let regions = find_faces(video, &faces, people, search, Limits::default()).unwrap();
+        let regions = find_faces(
+            video,
+            &faces,
+            people,
+            &Also::default(),
+            search,
+            Limits::default(),
+        )
+        .unwrap();
         assert_eq!(regions.check(), Ok(()));
         let seconds = started.elapsed().as_secs_f64();
         let (hidden, share) = score(truth, &regions);

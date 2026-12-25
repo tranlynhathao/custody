@@ -2,7 +2,7 @@
 
 use custody_video::ffmpeg::{preview, probe, samples, thumbnail, Audio, Frames, Limits};
 use custody_video::redact::{peaks, render, BEEP_HZ};
-use custody_video::track::{Key, Regions, Span, Track};
+use custody_video::track::{Key, Kind, Regions, Span, Track};
 use custody_video::Rect;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -62,6 +62,7 @@ fn a_hidden_copy_loses_the_detail_and_the_metadata() {
             on: true,
             keys: vec![Key { t: 0.0, rect }, Key { t: 2.0, rect }],
             person: false,
+            kind: Kind::Face,
         }],
         sound: Vec::new(),
     };

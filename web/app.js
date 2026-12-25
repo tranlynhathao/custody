@@ -266,11 +266,18 @@ function editor(itemId, video, state, canEdit) {
     toast("Rendering the hidden copy");
     watch(itemId);
   }) }, "Make hidden copy");
+  // Faces are always looked for; screens and number plates when they are asked for.
+  const wanted = { screens: false, plates: false };
+  const want = (key, label) => el("label", { class: "want" },
+    el("input", { type: "checkbox", onchange: (e) => { wanted[key] = e.target.checked; } }), label);
   const find = el("button", { onclick: act(async () => {
-    await api(`/api/items/${itemId}/detect`, { method: "POST" });
-    toast("Looking for faces");
+    await api(`/api/items/${itemId}/detect?screens=${wanted.screens}&plates=${wanted.plates}`, { method: "POST" });
+    toast("Looking for what to hide");
     watch(itemId);
   }) }, "Find faces");
+  const kinds = el("div", { class: "row kinds" });
+  const kindOf = (track) => track.kind ?? "face";
+  const nameOf = (track) => `${track.person ? "head" : { face: "area", screen: "screen", plate: "plate" }[kindOf(track)]} ${track.id}`;
   let reviewed = !!state.reviewed;
   const buttons = () => {
     save.disabled = !dirty;
@@ -284,6 +291,18 @@ function editor(itemId, video, state, canEdit) {
     timeline();
     stretches();
   };
+
+  // One switch for all the areas of a kind, when a copy should show them.
+  function switches() {
+    const present = ["face", "screen", "plate"].filter((kind) => regions.tracks.some((t) => kindOf(t) === kind));
+    if (present.length < 2) return kinds.replaceChildren();
+    kinds.replaceChildren(...present.map((kind) => {
+      const of = regions.tracks.filter((t) => kindOf(t) === kind);
+      const on = of.some((t) => t.on);
+      const name = { face: "faces and heads", screen: "screens", plate: "number plates" }[kind];
+      return el("button", { "aria-pressed": String(on), onclick: () => { of.forEach((t) => { t.on = !on; }); changed(); } }, `${name}: ${on ? "hidden" : "shown"}`);
+    }));
+  }
 
   // The sound: a loudness curve on which a drag picks a stretch to take out.
   const wave = el("div", { class: "wave", hidden: true });
@@ -372,7 +391,7 @@ function editor(itemId, video, state, canEdit) {
     layer.replaceChildren(...regions.tracks.map((track) => {
       const rect = boxAt(track, t);
       if (!rect) return null;
-      const node = el("div", { class: `box${track.on ? "" : " off"}${track.id === selected ? " selected" : ""}`, "data-id": track.id, title: `${track.person ? "head" : "area"} ${track.id}` }, canEdit && el("i"));
+      const node = el("div", { class: `box ${kindOf(track)}${track.on ? "" : " off"}${track.id === selected ? " selected" : ""}`, "data-id": track.id, title: nameOf(track) }, canEdit && el("i"));
       // Shown as it will be hidden, with the margin.
       Object.assign(node.style, {
         left: `${100 * clamp(rect.x - rect.w * MARGIN)}%`, top: `${100 * clamp(rect.y - rect.h * MARGIN)}%`,
@@ -383,6 +402,7 @@ function editor(itemId, video, state, canEdit) {
   }
 
   function timeline() {
+    if (canEdit) switches();
     const d = video.duration || 1;
     lanes.replaceChildren(...regions.tracks.map((track) => {
       const span = el("div", { class: "span" });
@@ -395,10 +415,10 @@ function editor(itemId, video, state, canEdit) {
         timeline();
       };
       return el("div", { class: `lane${track.on ? "" : " off"}${track.id === selected ? " selected" : ""}` },
-        el("button", { onclick: pick }, `${track.person ? "head" : "area"} ${track.id}`),
+        el("button", { onclick: pick }, nameOf(track)),
         el("div", { class: "track", onclick: pick }, span),
         canEdit && el("button", { onclick: () => { track.on = !track.on; changed(); }, "aria-pressed": String(track.on) }, track.on ? "hide: on" : "hide: off"),
-        canEdit && el("button", { class: "danger", "aria-label": `remove ${track.person ? "head" : "area"} ${track.id}`, onclick: () => { regions.tracks = regions.tracks.filter((x) => x !== track); changed(); } }, "✕"));
+        canEdit && el("button", { class: "danger", "aria-label": `remove ${nameOf(track)}`, onclick: () => { regions.tracks = regions.tracks.filter((x) => x !== track); changed(); } }, "✕"));
     }));
   }
 
@@ -475,10 +495,11 @@ function editor(itemId, video, state, canEdit) {
     seek,
     wave,
     el("div", { class: "row" }, play, el("button", { onclick: () => step(-0.1) }, "◀ 0.1 s"), el("button", { onclick: () => step(0.1) }, "0.1 s ▶"),
-      canEdit && find, canEdit && save, canEdit && render,
+      canEdit && find, canEdit && want("screens", "and screens"), canEdit && want("plates", "and number plates"), canEdit && save, canEdit && render,
       canEdit && el("button", { onclick: () => { if (seconds && !wave.hidden) addStretch(video.currentTime, Math.min(seconds, video.currentTime + 2)); } }, "Take out sound here")),
     soundList,
-    canEdit && el("p", { class: "muted" }, "Drag on the picture to add an area, drag an area to move it, its corner to resize it. Drag across the sound curve to take a stretch out. The detector misses faces: watch and listen to the whole video before saving."),
+    canEdit && el("p", { class: "muted" }, "Drag on the picture to add an area, drag an area to move it, its corner to resize it. Drag across the sound curve to take a stretch out. The detectors miss things: watch and listen to the whole video before saving."),
+    kinds,
     lanes,
   ];
 }

@@ -3,8 +3,11 @@
 pub mod detect;
 pub mod ffmpeg;
 pub mod jail;
+mod net;
 pub mod person;
+pub mod plate;
 pub mod redact;
+pub mod text;
 pub mod track;
 
 use serde::{Deserialize, Serialize};
