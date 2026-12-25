@@ -107,6 +107,51 @@ pub struct Also {
     pub plates: Option<Plates>,
 }
 
+/// A picture darker than this on average is multiplied up, towards `LIT` and at most `MOST`
+/// times, smoothed to take out the grain that this enlarges, and searched with lower scores.
+/// Chosen by the measurement in `bench/conditions`.
+const DARK: f32 = 60.0;
+const LIT: f32 = 100.0;
+const MOST: f32 = 8.0;
+const DARK_FACE: f32 = 0.25;
+const DARK_PERSON: f32 = 0.1;
+
+/// By how much a dark picture is multiplied before it is searched; nothing for one that is not.
+fn gain(data: &[u8]) -> Option<f32> {
+    let sum: u64 = data.iter().map(|&v| u64::from(v)).sum();
+    let mean = sum as f32 / data.len().max(1) as f32;
+    (mean < DARK).then(|| MOST.min(LIT / mean.max(1.0)))
+}
+
+/// The picture multiplied up and then smoothed: each pixel the mean of itself and its eight
+/// neighbours, those of the edge repeated outwards.
+fn lit(data: &[u8], width: usize, height: usize, gain: f32) -> Vec<u8> {
+    let bright: Vec<u8> = data
+        .iter()
+        .map(|&v| (f32::from(v) * gain + 0.5).min(255.0) as u8)
+        .collect();
+    // Summed along the rows, then down the columns.
+    let row = width * 3;
+    let mut across = vec![0u16; bright.len()];
+    for (sums, line) in across.chunks_exact_mut(row).zip(bright.chunks_exact(row)) {
+        for (i, sum) in sums.iter_mut().enumerate() {
+            let left = if i >= 3 { i - 3 } else { i };
+            let right = if i + 3 < row { i + 3 } else { i };
+            *sum = u16::from(line[left]) + u16::from(line[i]) + u16::from(line[right]);
+        }
+    }
+    let mut smooth = Vec::with_capacity(bright.len());
+    for y in 0..height {
+        let above = y.saturating_sub(1) * row;
+        let below = (y + 1).min(height - 1) * row;
+        for i in 0..row {
+            let sum = across[above + i] + across[y * row + i] + across[below + i];
+            smooth.push(((sum + 4) / 9) as u8);
+        }
+    }
+    smooth
+}
+
 /// Added around each area before it is hidden.
 pub const MARGIN: f32 = 0.15;
 /// Blocks across the shorter side of an area: too few to recognise a face, and for a plate or a
@@ -133,14 +178,23 @@ fn look(
     also: &Also,
     image: Image,
 ) -> Result<Seen> {
-    let mut faces = detector.detect(image)?;
+    let lightened = gain(image.data).map(|g| lit(image.data, image.width, image.height, g));
+    let (image, face_score, person_score) = match &lightened {
+        Some(data) => (
+            Image { data, ..image },
+            detector.threshold.min(DARK_FACE),
+            people.map(|p| p.threshold.min(DARK_PERSON)),
+        ),
+        None => (image, detector.threshold, people.map(|p| p.threshold)),
+    };
+    let mut faces = detector.detect_from(image, face_score)?;
     let mut bodies = Vec::new();
     let mut screens = Vec::new();
     let mut plates = Vec::new();
     if let Some(people) = people {
         // One look finds people, screens and vehicles alike.
         let kinds = [
-            (person::PEOPLE, people.threshold),
+            (person::PEOPLE, person_score.unwrap_or(people.threshold)),
             (person::SCREENS, SCREEN),
             (person::VEHICLES, VEHICLE),
         ];
@@ -164,7 +218,7 @@ fn look(
                 h: person.rect.h * 0.5,
                 ..person.rect
             };
-            faces.extend(detector.detect_in(image, upper)?);
+            faces.extend(detector.detect_in_from(image, upper, face_score)?);
         }
         bodies = found
             .iter()
@@ -252,7 +306,12 @@ pub fn find_faces(
         let mut passed: Option<(u32, Vec<u8>)> = None;
         let mut n = 0u32;
         while frames.next_into(&mut frame)? {
-            let copy = small(&frame, width, height);
+            let mut copy = small(&frame, width, height);
+            // In the dark every difference is small: compared as it will be searched.
+            if let Some(g) = gain(&copy) {
+                copy.iter_mut()
+                    .for_each(|v| *v = (f32::from(*v) * g).min(255.0) as u8);
+            }
             let due = searched
                 .as_ref()
                 .is_none_or(|(at, then)| n - at >= search.every || moved(then, &copy));

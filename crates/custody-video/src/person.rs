@@ -70,9 +70,12 @@ impl PersonDetector {
     }
 
     pub fn detect(&self, image: Image) -> Result<Vec<Person>> {
-        Ok(self
-            .detect_kinds(image, &[(PEOPLE, self.threshold)])?
-            .remove(0))
+        self.detect_from(image, self.threshold)
+    }
+
+    /// The same with another score from which a person counts.
+    pub fn detect_from(&self, image: Image, threshold: f32) -> Result<Vec<Person>> {
+        Ok(self.detect_kinds(image, &[(PEOPLE, threshold)])?.remove(0))
     }
 
     /// One look at the image for several kinds of thing: for each kind, a list of classes and the
