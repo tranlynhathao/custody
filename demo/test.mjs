@@ -12,9 +12,12 @@ const here = new URL(".", import.meta.url).pathname;
 const read = (p) => readFileSync(join(here, p), "utf8");
 const key = read("sample/log.pub").trim();
 const earlier = read("sample/earlier.checkpoint");
+const witness = read("sample/witness.pub").trim();
 
+// The forged export holds the same files as the honest one.
+const contentOf = (folder) => (folder === "sample-rebuilt" ? "sample" : folder);
 const load = (folder) => {
-  const dir = join(here, folder, "content");
+  const dir = join(here, contentOf(folder), "content");
   const names = existsSync(dir) ? readdirSync(dir) : [];
   return {
     bundle: JSON.parse(read(`${folder}/bundle.json`)),
@@ -33,14 +36,17 @@ const cases = {
   "one byte of a file": (s) => s.files.size && (s.files.values().next().value[1000] ^= 1),
   "a file removed": (s) => s.files.delete(s.files.keys().next().value),
   "an extra file": (s) => s.files.set("extra", Uint8Array.of(1)),
-  "an edited actor": (s) => edit(s.bundle, "viewed", /"actor":"[^"]+"/, '"actor":"mallory"'),
-  "an added field": (s) => edit(s.bundle, "viewed", /}$/, ',"note":1}'),
-  "a removed entry": (s) => s.bundle.entries.splice(lineOf(s.bundle, "viewed"), 1),
+  "an edited actor": (s) => edit(s.bundle, "received", /"actor":"[^"]+"/, '"actor":"mallory"'),
+  "an added field": (s) => edit(s.bundle, "received", /}$/, ',"note":1}'),
+  "a removed entry": (s) => s.bundle.entries.splice(lineOf(s.bundle, "received"), 1),
   "a dropped last entry": (s) => s.bundle.entries.pop(),
   "swapped entries": (s) => s.bundle.entries.reverse(),
-  "a wrong signature": (s) => (s.bundle.checkpoint = s.bundle.checkpoint.replace(/.{8}=*\n$/, "AAAAAA==\n")),
+  // The first signature line is the log's; the witness signs below it.
+  "a wrong signature": (s) => (s.bundle.checkpoint = s.bundle.checkpoint.replace(/^(\u2014 \S+ .{20}).{8}/m, "$1AAAAAAAA")),
   "a different export id": (s) => s.bundle.scope.kind === "export" && (s.bundle.scope.export_id = "other"),
   "an unsafe path": (s) => s.bundle.items?.[0] && (s.bundle.items[0].path = "content/../x"),
+  "the cosignature removed": (s) => (s.bundle.checkpoint = s.bundle.checkpoint.replace(/\u2014 witness\S* \S+\n/, "")),
+  "a cosignature altered": (s) => (s.bundle.checkpoint = s.bundle.checkpoint.replace(/(\u2014 witness\S* .{40})./, "$1!")),
   "an earlier checkpoint": (s) => (s.seen = earlier),
   "an earlier checkpoint, proof removed": (s) => {
     s.seen = earlier;
@@ -49,17 +55,17 @@ const cases = {
 };
 
 let compared = 0;
-for (const folder of ["sample", "sample-log"]) {
+for (const folder of ["sample", "sample-log", "sample-rebuilt"]) {
   for (const [name, alter] of Object.entries(cases)) {
     const state = load(folder);
     alter(state);
     const dir = mkdtempSync(join(tmpdir(), "custody-"));
-    cpSync(join(here, folder), dir, { recursive: true });
+    cpSync(join(here, contentOf(folder)), dir, { recursive: true });
     execFileSync("find", [dir, "-path", "*/content/*", "-delete"]);
     writeFileSync(join(dir, "bundle.json"), JSON.stringify(state.bundle));
     if (state.files.size) execFileSync("mkdir", ["-p", join(dir, "content")]);
     for (const [file, data] of state.files) writeFileSync(join(dir, "content", file), data);
-    const args = ["verify", dir, "--json", "--key", key];
+    const args = ["verify", dir, "--json", "--key", key, "--witness", witness];
     if (state.seen) {
       writeFileSync(join(dir, "seen"), state.seen);
       args.push("--seen", join(dir, "seen"));
@@ -68,9 +74,10 @@ for (const folder of ["sample", "sample-log"]) {
     assert.ok(run.status === 0 || run.status === 1, `${folder}, ${name}: ${run.stderr}`);
     const failed = (findings) => [...new Set(findings.filter((f) => f.status === "fail").map((f) => f.check))].sort();
     const rust = failed(JSON.parse(run.stdout).findings);
-    const js = failed((await verify(state.bundle, state.files, { pinnedKey: key, seen: state.seen })).findings);
+    const js = failed((await verify(state.bundle, state.files, { pinnedKey: key, seen: state.seen, witnesses: [witness] })).findings);
     assert.deepEqual(js, rust, `${folder}, ${name}`);
-    if (name === "untouched") assert.deepEqual(rust, [], `${folder} must verify`);
+    // Only the witness tells the forged export from an honest one.
+    if (name === "untouched") assert.deepEqual(rust, folder === "sample-rebuilt" ? ["checkpoint.witnessed"] : [], `${folder}`);
     else if (name !== "a different export id" && name !== "an unsafe path" && !name.startsWith("an earlier")) {
       assert.ok(rust.length || (folder === "sample-log" && name.includes("file")), `${folder}, ${name}: nothing failed`);
     }

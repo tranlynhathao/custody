@@ -24,7 +24,7 @@ The people in the footage are computer-generated; no real person appears in this
 
 ## Try it
 
-The demo needs no service: a real exported bundle, checked in your browser, with its history in plain words beside the hash tree that was signed. Alter anything and the branch it sits on turns red.
+The demo needs no service: a real exported bundle, checked in your browser, with its history in plain words beside the hash tree that was signed. Alter anything and the branch it sits on turns red. One button rebuilds the whole log with its real private key: every line then adds up, and only the missing signature of the witness gives it away.
 
 ```sh
 python3 -m http.server -d demo          # then open http://localhost:8000

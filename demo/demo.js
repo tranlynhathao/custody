@@ -83,6 +83,10 @@ const original = await sample("sample");
 const fullLog = await sample("sample-log");
 const key = (await (await load("sample/log.pub")).text()).trim();
 const earlier = await (await load("sample/earlier.checkpoint")).text();
+// A second service with its own key: it signs a checkpoint only if the log grew from the last one.
+const witness = (await (await load("sample/witness.pub")).text()).trim();
+// The export as the log's own keeper could forge it: same files, one line gone, signed again.
+const rebuilt = { bundle: await (await load("sample-rebuilt/bundle.json")).json(), files: original.files };
 
 // What each item is, in words, from the unaltered log.
 const things = new Map();
@@ -154,8 +158,10 @@ const attacks = [
   ["Delete a line of history", () => state.bundle.entries.splice(lineOf("viewed"), 1)],
   ["Hide that it was exported", () => state.bundle.entries.pop()],
   ["Slip in another file", () => state.files.set("extra", new Uint8Array([1, 2, 3]))],
+  ["Rebuild the log with its real key", () => reset(rebuilt)],
   ["Forge the signature", () => {
-    state.bundle.checkpoint = state.bundle.checkpoint.replace(/.{8}=*\n$/, "AAAAAA==\n");
+    // The first signature line is the log's; the witness signs below it.
+    state.bundle.checkpoint = state.bundle.checkpoint.replace(/^(\u2014 \S+ .{20}).{8}/m, "$1AAAAAAAA");
   }],
   ["Cut the end of the whole log", async () => {
     await reset(fullLog);
@@ -180,13 +186,14 @@ function reason(failed, edited, gone) {
   if (edited.length) return `Line ${edited[0]} was changed: its fingerprint changed, and so did every node from it up to the signed root.`;
   if (has("content.match")) return "The video is not the file that was handed in: its bytes no longer give the fingerprint written on that line.";
   if (has("seen.truncated")) return "Lines you saw earlier are no longer there.";
+  if (has("checkpoint.witnessed")) return "Every line adds up and the signature is real: whoever holds the log's key rewrote the history and signed it again. Only the witness, a second service that saw the old history, has not signed this one.";
   return failed[0]?.detail ?? "";
 }
 
 let drawing = 0;
 async function check() {
   const turn = ++drawing;
-  const { findings } = await verify(state.bundle, state.files, { pinnedKey: key, seen });
+  const { findings } = await verify(state.bundle, state.files, { pinnedKey: key, seen, witnesses: [witness] });
   const failed = findings.filter((f) => f.status === "fail");
   const lines = new Map(state.bundle.entries.map((e) => [e.index, e.data]));
   await hashTree(tree, lines, "now");
@@ -204,8 +211,11 @@ async function check() {
     : `Every line adds up to the signed root, and ${state.files.size ? "both videos match their fingerprints" : "no file is claimed that is not there"}.${seen ? " It also extends the copy saved earlier." : ""}`;
 
   const rootChanged = !tree.now || hex(tree.now) !== hex(tree.was);
-  $("seal").classList.toggle("broken", forged || rootChanged);
-  $("seal-title").textContent = forged ? "The signature does not verify" : rootChanged ? "The lines no longer give the signed root" : "Root signed by the log";
+  const unseen = failed.some((f) => f.check === "checkpoint.witnessed");
+  $("seal").classList.toggle("broken", forged || rootChanged || unseen);
+  $("seal-title").textContent = forged ? "The signature does not verify"
+    : rootChanged ? "The lines no longer give the signed root"
+      : unseen ? "Signed by the log, but not by the witness" : "Root signed by the log and by a witness";
   $("root").textContent = hex(b64(state.bundle.checkpoint.split("\n")[2]));
   const size = Number(state.bundle.checkpoint.split("\n")[1]);
   $("chain-note").textContent = pristine === fullLog
