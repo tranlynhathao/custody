@@ -46,6 +46,7 @@ jobs:
           scripts/make-sample.sh
       - run: node demo/test.mjs target/debug/custody
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: samples
           path: demo/sample*
