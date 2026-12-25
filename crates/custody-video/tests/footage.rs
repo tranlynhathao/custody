@@ -62,6 +62,7 @@ fn the_people_in_the_demo_footage_are_hidden() {
     let people = PersonDetector::shipped().unwrap();
     let video = demo.join("park.mp4");
 
+    let mut report = String::new();
     let mut results = BTreeMap::new();
     for (name, people) in [("faces only", None), ("faces and heads", Some(&people))] {
         let started = Instant::now();
@@ -69,17 +70,24 @@ fn the_people_in_the_demo_footage_are_hidden() {
         assert_eq!(regions.check(), Ok(()));
         let seconds = started.elapsed().as_secs_f64();
         let (hidden, share) = score(&truth, &regions);
-        println!(
-            "{name}: {:.1} % of the picture hidden, {} areas, {seconds:.0} s for {} frames of video",
+        report += &format!(
+            "{name}: {:.1} % of the picture hidden, {} areas, {seconds:.0} s for {} frames of video\n",
             100.0 * share,
             regions.tracks.len(),
             truth.len()
         );
         for (who, (hit, of)) in &hidden {
-            println!("  {who}: {hit} of {of} frames");
+            report += &format!("  {who}: {hit} of {of} frames\n");
         }
         results.insert(name, hidden);
     }
+    // Also kept in a file, so that a run that passes still shows its numbers.
+    println!("{report}");
+    std::fs::write(
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join("footage.txt"),
+        &report,
+    )
+    .unwrap();
     let (before, after) = (&results["faces only"], &results["faces and heads"]);
     assert_eq!(after.len(), 4, "every person is in view at some point");
     for (who, &(hit, of)) in after {

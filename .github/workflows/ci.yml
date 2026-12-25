@@ -33,6 +33,7 @@ jobs:
       - run: cargo test --workspace --locked -- --include-ignored
         env:
           CUSTODY_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+      - run: cat target/tmp/footage.txt
       - run: cargo build -p custody-cli --locked && node demo/test.mjs target/debug/custody
 
   browser:
