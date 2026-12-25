@@ -1,8 +1,8 @@
 //! Needs ffmpeg and ffprobe on the path. The footage is generated here.
 
-use custody_video::ffmpeg::{preview, probe, thumbnail, Frames, Limits};
-use custody_video::redact::render;
-use custody_video::track::{Key, Regions, Track};
+use custody_video::ffmpeg::{preview, probe, samples, thumbnail, Audio, Frames, Limits};
+use custody_video::redact::{peaks, render, BEEP_HZ};
+use custody_video::track::{Key, Regions, Span, Track};
 use custody_video::Rect;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -62,6 +62,7 @@ fn a_hidden_copy_loses_the_detail_and_the_metadata() {
             on: true,
             keys: vec![Key { t: 0.0, rect }, Key { t: 2.0, rect }],
         }],
+        sound: Vec::new(),
     };
     render(&source, &target, &regions, Limits::default()).unwrap();
     let info = probe(&target).unwrap();
@@ -122,4 +123,93 @@ fn a_run_that_takes_too_long_is_killed() {
         ..Limits::default()
     };
     assert!(preview(&source, &dir.join("out.mp4"), limits).is_err());
+}
+
+/// Two seconds of noise on two channels beside the picture: any sample that leaks through shows.
+fn noisy_footage(path: &Path) {
+    let status = Command::new("ffmpeg")
+        .args(["-loglevel", "error", "-f", "lavfi", "-i"])
+        .arg("testsrc=size=320x240:rate=10:duration=2")
+        .args(["-f", "lavfi", "-i"])
+        .arg("anoisesrc=r=44100:a=0.5:d=2:seed=7,aformat=channel_layouts=stereo")
+        .args(["-c:a", "aac", "-pix_fmt", "yuv420p", "-y"])
+        .arg(path)
+        .status()
+        .expect("ffmpeg is installed");
+    assert!(status.success());
+}
+
+fn all_samples(path: &Path) -> (Audio, Vec<i16>) {
+    let audio = probe(path).unwrap().audio.expect("a sound track");
+    let mut all = Vec::new();
+    samples(path, audio, Limits::default(), |piece| {
+        all.extend_from_slice(piece);
+        Ok(())
+    })
+    .unwrap();
+    (audio, all)
+}
+
+#[test]
+fn every_sample_of_a_taken_out_stretch_is_replaced_and_no_other() {
+    let dir = work("sound");
+    let (source, target) = (dir.join("in.mp4"), dir.join("out.mp4"));
+    noisy_footage(&source);
+    let regions = Regions {
+        tracks: Vec::new(),
+        sound: vec![
+            Span {
+                from: 0.5,
+                to: 1.0,
+                beep: false,
+            },
+            Span {
+                from: 1.2,
+                to: 1.5,
+                beep: true,
+            },
+        ],
+    };
+    render(&source, &target, &regions, Limits::default()).unwrap();
+    let (audio, before) = all_samples(&source);
+    let (after_audio, after) = all_samples(&target);
+    assert_eq!(
+        (audio, after_audio),
+        (
+            Audio {
+                rate: 44100,
+                channels: 2
+            },
+            audio
+        )
+    );
+    assert_eq!(after.len(), before.len());
+    assert!(
+        !dir.join("out.pcm").exists(),
+        "the samples in between are not left behind"
+    );
+    let (mut kept, mut silent, mut beeped) = (0, 0, 0);
+    for (i, (&was, &is)) in before.iter().zip(&after).enumerate() {
+        let n = i / 2;
+        if (22_050..44_100).contains(&n) {
+            assert_eq!(is, 0, "sample {n} is inside the silenced stretch");
+            silent += 1;
+        } else if (52_920..66_150).contains(&n) {
+            let turn = n as f64 / 44100.0 * BEEP_HZ * std::f64::consts::TAU;
+            let tone = (turn.sin() * 0.2 * f64::from(i16::MAX)).round() as i16;
+            assert_eq!(is, tone, "sample {n} is inside the beeped stretch");
+            beeped += 1;
+        } else {
+            assert_eq!(is, was, "sample {n} is outside both stretches");
+            kept += 1;
+        }
+    }
+    assert_eq!((silent, beeped), (2 * 22_050, 2 * 13_230));
+    assert!(kept > 2 * 50_000 && before.iter().any(|&s| s.unsigned_abs() > 1000));
+    let (seconds, loud) = peaks(&target, 20, Limits::default()).unwrap();
+    assert!((seconds - 2.0).abs() < 0.1, "{seconds}");
+    assert!(
+        loud[6] == 0.0 && loud[8] == 0.0 && loud[2] > 0.1,
+        "{loud:?}"
+    );
 }

@@ -248,6 +248,7 @@ function setKey(track, t, rect) {
 
 function editor(itemId, video, state, canEdit) {
   let regions = structuredClone(state.reviewed ?? state.found ?? { tracks: [] });
+  regions.sound ??= [];
   let selected = null;
   let dirty = !state.reviewed && !!state.found;
   const layer = el("div", { class: "layer" });
@@ -256,6 +257,7 @@ function editor(itemId, video, state, canEdit) {
   const save = el("button", { class: "primary", onclick: act(async () => {
     await api(`/api/items/${itemId}/regions`, { method: "PUT", json: regions });
     dirty = false;
+    reviewed = true;
     toast("Reviewed areas saved and recorded");
     buttons();
   }) }, "Save reviewed areas");
@@ -272,7 +274,7 @@ function editor(itemId, video, state, canEdit) {
   let reviewed = !!state.reviewed;
   const buttons = () => {
     save.disabled = !dirty;
-    render.disabled = dirty || !(reviewed = reviewed || !dirty);
+    render.disabled = dirty || !reviewed;
   };
 
   const changed = () => {
@@ -280,10 +282,93 @@ function editor(itemId, video, state, canEdit) {
     buttons();
     paint();
     timeline();
+    stretches();
   };
+
+  // The sound: a loudness curve on which a drag picks a stretch to take out.
+  const wave = el("div", { class: "wave", hidden: true });
+  const head = el("div", { class: "head" });
+  const soundList = el("div", { class: "stretches" });
+  let seconds = 0;
+
+  get(`/api/items/${itemId}/waveform`).then((sound) => {
+    seconds = sound.seconds;
+    if (!sound.peaks.length) {
+      soundList.replaceChildren(el("p", { class: "muted" }, "This video has no sound."));
+      return;
+    }
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", `0 0 ${sound.peaks.length} 100`);
+    svg.setAttribute("preserveAspectRatio", "none");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(svg.namespaceURI, "path");
+    path.setAttribute("d", sound.peaks.map((p, i) => `M${i + 0.5} ${50 - Math.max(0.6, p * 50)}V${50 + Math.max(0.6, p * 50)}`).join(""));
+    svg.append(path);
+    wave.replaceChildren(svg, head);
+    wave.hidden = false;
+    stretches();
+  }).catch((e) => soundList.replaceChildren(el("p", { class: "muted" }, `The sound could not be read: ${e.message}`)));
+
+  const at = (e) => {
+    const box = wave.getBoundingClientRect();
+    return clamp((e.clientX - box.left) / box.width) * seconds;
+  };
+  const round = (t) => Math.round(t * 100) / 100;
+  const addStretch = (from, to) => {
+    regions.sound.push({ from: round(from), to: round(to), beep: false });
+    regions.sound.sort((a, b) => a.from - b.from);
+    changed();
+  };
+
+  wave.addEventListener("pointerdown", (e) => {
+    const start = at(e);
+    const picked = el("div", { class: "cut picking" });
+    wave.append(picked);
+    wave.setPointerCapture(e.pointerId);
+    const move = (ev) => {
+      const t = at(ev);
+      place(picked, Math.min(start, t), Math.max(start, t));
+    };
+    const up = (ev) => {
+      wave.removeEventListener("pointermove", move);
+      picked.remove();
+      const t = at(ev);
+      if (canEdit && Math.abs(t - start) > Math.max(0.05, seconds / 400)) addStretch(Math.min(start, t), Math.max(start, t));
+      else video.currentTime = t;
+    };
+    wave.addEventListener("pointermove", move);
+    wave.addEventListener("pointerup", up, { once: true });
+  });
+
+  function place(node, from, to) {
+    Object.assign(node.style, { left: `${(100 * from) / seconds}%`, width: `${(100 * (to - from)) / seconds}%` });
+  }
+
+  function stretches() {
+    if (!seconds || wave.hidden) return;
+    wave.querySelectorAll(".cut").forEach((n) => n.remove());
+    for (const span of regions.sound) {
+      const node = el("div", { class: `cut${span.beep ? " beep" : ""}` });
+      place(node, span.from, span.to);
+      wave.append(node);
+    }
+    const number = (span, key, label) => el("input", { type: "number", min: 0, max: Math.ceil(seconds * 100) / 100, step: 0.01, value: span[key], "aria-label": label, disabled: !canEdit, onchange: (e) => {
+      const value = clamp(Number(e.target.value), 0, seconds);
+      const next = { ...span, [key]: round(value) };
+      if (next.from < next.to) span[key] = next[key];
+      changed();
+    } });
+    soundList.replaceChildren(...regions.sound.map((span, i) => el("div", { class: "row stretch" },
+      el("span", {}, `sound ${i + 1}`), number(span, "from", `start of stretch ${i + 1} in seconds`), "to", number(span, "to", `end of stretch ${i + 1} in seconds`), "s",
+      canEdit && el("button", { "aria-pressed": String(!!span.beep), onclick: () => { span.beep = !span.beep; changed(); } }, span.beep ? "beep" : "silence"),
+      canEdit && el("button", { class: "danger", "aria-label": `keep stretch ${i + 1}`, onclick: () => { regions.sound.splice(i, 1); changed(); } }, "✕"))));
+  }
 
   function paint() {
     const t = video.currentTime;
+    // While checking, what will be taken out is not played.
+    video.muted = regions.sound.some((s) => t >= s.from && t < s.to);
+    if (seconds) head.style.left = `${(100 * t) / seconds}%`;
     layer.replaceChildren(...regions.tracks.map((track) => {
       const rect = boxAt(track, t);
       if (!rect) return null;
@@ -388,9 +473,12 @@ function editor(itemId, video, state, canEdit) {
   return [
     el("div", { class: "stage" }, video, layer),
     seek,
+    wave,
     el("div", { class: "row" }, play, el("button", { onclick: () => step(-0.1) }, "◀ 0.1 s"), el("button", { onclick: () => step(0.1) }, "0.1 s ▶"),
-      canEdit && find, canEdit && save, canEdit && render),
-    canEdit && el("p", { class: "muted" }, "Drag on the picture to add an area, drag an area to move it, its corner to resize it. The detector misses faces: watch the whole video before saving."),
+      canEdit && find, canEdit && save, canEdit && render,
+      canEdit && el("button", { onclick: () => { if (seconds && !wave.hidden) addStretch(video.currentTime, Math.min(seconds, video.currentTime + 2)); } }, "Take out sound here")),
+    soundList,
+    canEdit && el("p", { class: "muted" }, "Drag on the picture to add an area, drag an area to move it, its corner to resize it. Drag across the sound curve to take a stretch out. The detector misses faces: watch and listen to the whole video before saving."),
     lanes,
   ];
 }

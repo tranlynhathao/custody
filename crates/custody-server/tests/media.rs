@@ -121,3 +121,56 @@ async fn a_hidden_copy_is_a_new_item_tied_to_the_original() {
         StatusCode::INTERNAL_SERVER_ERROR
     );
 }
+
+#[tokio::test]
+#[ignore = "needs Postgres"]
+async fn taking_sound_out_is_logged_and_named_on_the_copy() {
+    let s = service().await;
+    s.case("c1").await;
+    let path = std::env::temp_dir().join(format!("custody-sound-{}.mp4", custody_server::new_id()));
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-loglevel", "error", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=320x240:rate=10:duration=2")
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=2"])
+        .args(["-c:a", "aac", "-pix_fmt", "yuv420p", "-y"])
+        .arg(&path)
+        .status()
+        .expect("ffmpeg is installed");
+    assert!(status.success());
+    let id = s.upload("c1", &std::fs::read(path).unwrap()).await;
+    assert_eq!(job(&s, &id, "preview").await["status"], "done");
+
+    let waveform = format!("/api/items/{id}/waveform");
+    let heard = s.call("GET", &waveform, "vic", None).await.json();
+    assert!(heard["peaks"].as_array().unwrap().len() > 1000, "{heard}");
+
+    let regions = format!("/api/items/{id}/regions");
+    let backwards = json!({ "tracks": [], "sound": [{ "from": 1.5, "to": 0.5 }] });
+    let cut = json!({ "tracks": [], "sound": [{ "from": 0.5, "to": 1.5, "beep": true }] });
+    assert_eq!(
+        s.call("PUT", &regions, "olga", Some(backwards))
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        s.call("PUT", &regions, "olga", Some(cut)).await.status,
+        StatusCode::NO_CONTENT
+    );
+    let redactions = format!("/api/items/{id}/redactions");
+    assert_eq!(
+        s.call("POST", &redactions, "olga", None).await.status,
+        StatusCode::ACCEPTED
+    );
+    let done = job(&s, &id, "render").await;
+    assert_eq!(done["status"], "done", "{done}");
+    let copy = done["result_item"].as_str().unwrap().to_string();
+    let item = s
+        .call("GET", &format!("/api/items/{copy}"), "olga", None)
+        .await
+        .json();
+    let name = item["item"]["name"].as_str().unwrap();
+    assert!(name.ends_with("(sound removed).mp4"), "{name}");
+    let log = s.full_log().await;
+    assert!(check(&log, &Default::default(), None).ok());
+}

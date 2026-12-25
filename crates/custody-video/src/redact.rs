@@ -1,10 +1,11 @@
 //! Detection over a whole video, and the hidden copy made from the reviewed areas.
 
 use crate::detect::{Detector, Image};
-use crate::ffmpeg::{probe, Encoder, Frames, Limits};
-use crate::track::{Regions, Tracker};
+use crate::ffmpeg::{probe, samples, Audio, Encoder, Frames, Limits, Sound};
+use crate::track::{Regions, Span, Tracker};
 use crate::Rect;
 use anyhow::Result;
+use std::io::Write;
 use std::path::Path;
 
 /// Frames per second that are searched; the areas move in straight lines in between.
@@ -74,12 +75,57 @@ pub fn pixelate(frame: &mut [u8], width: usize, height: usize, area: Rect) {
     }
 }
 
-/// Writes a copy of `source` with every switched-on area hidden.
+/// The tone that stands in for a stretch of sound, and how loud it is.
+pub const BEEP_HZ: f64 = 1000.0;
+const BEEP_LEVEL: f64 = 0.2;
+
+/// Replaces every sample inside a span. `first` is the number of the first frame of `piece`.
+pub fn silence(piece: &mut [i16], first: u64, audio: Audio, spans: &[Span]) {
+    let channels = usize::from(audio.channels);
+    let rate = f64::from(audio.rate);
+    let end = first + (piece.len() / channels) as u64;
+    for span in spans {
+        // Outwards to whole samples: a boundary never leaves a sliver to be heard.
+        let from = ((span.from * rate).floor() as u64).max(first);
+        let to = ((span.to * rate).ceil() as u64).min(end);
+        for n in from..to {
+            let value = if span.beep {
+                let turn = n as f64 / rate * BEEP_HZ * std::f64::consts::TAU;
+                (turn.sin() * BEEP_LEVEL * f64::from(i16::MAX)).round() as i16
+            } else {
+                0
+            };
+            let at = (n - first) as usize * channels;
+            piece[at..at + channels].fill(value);
+        }
+    }
+}
+
+/// Writes a copy of `source` with every switched-on area hidden and every span of sound taken out.
 pub fn render(source: &Path, target: &Path, regions: &Regions, limits: Limits) -> Result<()> {
     let info = probe(source)?;
     let (width, height) = fit(info.width, info.height, u32::MAX);
     let mut frames = Frames::open(source, width, height, info.fps, limits)?;
-    let mut encoder = Encoder::open(target, source, width, height, info.fps, limits)?;
+    // Named after the target, so it lies in the folder this run may write to.
+    let taken_out = target.with_extension("pcm");
+    let sound = match info.audio {
+        Some(audio) if !regions.sound.is_empty() => {
+            let mut file = std::io::BufWriter::new(std::fs::File::create(&taken_out)?);
+            let mut at = 0;
+            samples(source, audio, limits, |piece| {
+                silence(piece, at, audio, &regions.sound);
+                at += (piece.len() / usize::from(audio.channels)) as u64;
+                for sample in piece.iter() {
+                    file.write_all(&sample.to_le_bytes())?;
+                }
+                Ok(())
+            })?;
+            file.flush()?;
+            Sound::Samples(&taken_out, audio)
+        }
+        _ => Sound::Of(source),
+    };
+    let mut encoder = Encoder::open(target, sound, width, height, info.fps, limits)?;
     let mut frame = Vec::new();
     let mut n = 0u64;
     while frames.next_into(&mut frame)? {
@@ -95,5 +141,43 @@ pub fn render(source: &Path, target: &Path, regions: &Regions, limits: Limits) -
         n += 1;
     }
     frames.finish()?;
-    encoder.finish()
+    encoder.finish()?;
+    if let Sound::Samples(path, _) = sound {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+/// The loudest sample of each of at most `buckets` equal stretches, from 0 to 1. Empty when there
+/// is no sound. For the timeline on which a person picks what to take out.
+pub fn peaks(source: &Path, buckets: usize, limits: Limits) -> Result<(f64, Vec<f32>)> {
+    let info = probe(source)?;
+    let mut peaks = Vec::new();
+    if info.audio.is_none() {
+        return Ok((info.seconds, peaks));
+    }
+    let audio = Audio {
+        rate: 8000,
+        channels: 1,
+    };
+    let each = ((info.seconds * f64::from(audio.rate)) as usize)
+        .div_ceil(buckets.max(1))
+        .max(1);
+    let (mut loudest, mut held, mut total) = (0u16, 0, 0u64);
+    samples(source, audio, limits, |piece| {
+        for &sample in piece.iter() {
+            loudest = loudest.max(sample.unsigned_abs());
+            held += 1;
+            total += 1;
+            if held == each {
+                peaks.push(f32::from(loudest) / 32768.0);
+                (loudest, held) = (0, 0);
+            }
+        }
+        Ok(())
+    })?;
+    if held > 0 {
+        peaks.push(f32::from(loudest) / 32768.0);
+    }
+    Ok((total as f64 / f64::from(audio.rate), peaks))
 }

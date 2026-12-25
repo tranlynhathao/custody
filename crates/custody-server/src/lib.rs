@@ -334,6 +334,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/items/{id}/redactions", post(media::redact))
         .route("/api/items/{id}/preview", get(media::preview))
         .route("/api/items/{id}/thumbnail", get(media::thumbnail))
+        .route("/api/items/{id}/waveform", get(media::waveform))
         .route("/api/items/{id}/content", get(api::content))
         .route("/api/log/checkpoint", get(export::checkpoint))
         .route("/api/log/consistency", get(export::consistency))

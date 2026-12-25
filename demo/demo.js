@@ -122,8 +122,8 @@ function story(e) {
     case "preview_made": return `The service made a viewing copy of ${thing(e.item)}`;
     case "viewed": return `${who} ${viewed(event.what, e.item)}`;
     case "denied": return `${who} was refused: ${event.what}`;
-    case "regions_saved": return `${who} approved the faces to hide`;
-    case "derived": return "The service made a copy with those faces hidden, tied to the recording";
+    case "regions_saved": return `${who} approved what to hide`;
+    case "derived": return "The service made a copy with that hidden, tied to the recording";
     case "exported": return `${who} exported ${thing(e.item)} to ${event.recipient}`;
     case "retention_set": return `${thing(e.item).replace(/^./, (c) => c.toUpperCase())} must be kept ${event.until ? `until ${day(event.until)}` : "until someone decides"}`;
     case "hold_set": return `${who} put it on legal hold: ${event.reason}`;

@@ -1,5 +1,6 @@
-// The web application in a real browser: an upload carries on after the page is reloaded, and an
-// area to hide can be drawn, moved and resized by dragging on the picture.
+// The web application in a real browser: an upload carries on after the page is reloaded, an area
+// to hide can be drawn, moved and resized by dragging on the picture, and a stretch of sound picked
+// by dragging on its curve is silent in the hidden copy.
 // Usage: E2E_DATABASE_URL=postgres://... node web.mjs path/to/custody-server   (an empty database)
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
@@ -80,6 +81,42 @@ async function open(who) {
   return { context, page, errors };
 }
 
+async function until(what, ready) {
+  for (let i = 0; i < 900; i++) {
+    const found = await ready();
+    if (found) return found;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  assert.fail(`${what} did not happen`);
+}
+
+const jobDone = (item, kind) => until(`the ${kind} job`, async () => {
+  const jobs = await (await api(olga, `/api/items/${item}/jobs`)).json();
+  assert.ok(!jobs.some((j) => j.status === "failed"), JSON.stringify(jobs));
+  return jobs.find((j) => j.kind === kind && j.status === "done");
+});
+
+/** Uploads through the API and waits for the preview. */
+async function uploadVideo(name, footage) {
+  const b64 = (s) => Buffer.from(s).toString("base64");
+  const tus = { "Tus-Resumable": "1.0.0" };
+  const made = await api(olga, "/uploads", {
+    method: "POST",
+    headers: { ...tus, "Upload-Length": String(footage.length), "Upload-Metadata": `case ${b64("e2e")},filename ${b64(name)},filetype ${b64("video/mp4")}` },
+  });
+  const location = made.headers.get("location");
+  await api(olga, location, { method: "PATCH", headers: { ...tus, "Upload-Offset": "0", "Content-Type": "application/offset+octet-stream" }, body: footage });
+  const item = location.split("/").pop();
+  await jobDone(item, "preview");
+  return item;
+}
+
+/** The first sound track as 16-bit mono samples at 48 kHz, decoded by ffmpeg. */
+function samples(file) {
+  const out = execFileSync("ffmpeg", ["-loglevel", "error", "-i", file, "-map", "0:a:0", "-f", "s16le", "-ac", "1", "-ar", "48000", "pipe:1"], { maxBuffer: 1 << 26 });
+  return new Int16Array(out.buffer, out.byteOffset, out.length / 2);
+}
+
 test("an upload carries on where it was after the page is reloaded", async () => {
   const file = join(work, "long recording.bin");
   const content = randomBytes(2 * PIECE + 12345);
@@ -122,22 +159,7 @@ test("an upload carries on where it was after the page is reloaded", async () =>
 });
 
 test("an area is drawn, moved and resized by dragging, then saved", async () => {
-  const footage = readFileSync(join(root, "demo/footage/park.mp4"));
-  const b64 = (s) => Buffer.from(s).toString("base64");
-  const tus = { "Tus-Resumable": "1.0.0" };
-  const made = await api(olga, "/uploads", {
-    method: "POST",
-    headers: { ...tus, "Upload-Length": String(footage.length), "Upload-Metadata": `case ${b64("e2e")},filename ${b64("park.mp4")},filetype ${b64("video/mp4")}` },
-  });
-  const location = made.headers.get("location");
-  await api(olga, location, { method: "PATCH", headers: { ...tus, "Upload-Offset": "0", "Content-Type": "application/offset+octet-stream" }, body: footage });
-  const item = location.split("/").pop();
-  for (let i = 0; ; i++) {
-    const jobs = await (await api(olga, `/api/items/${item}/jobs`)).json();
-    if (jobs.some((j) => j.kind === "preview" && j.status === "done")) break;
-    assert.ok(i < 600 && !jobs.some((j) => j.status === "failed"), JSON.stringify(jobs));
-    await new Promise((r) => setTimeout(r, 200));
-  }
+  const item = await uploadVideo("park.mp4", readFileSync(join(root, "demo/footage/park.mp4")));
 
   const { context, page, errors } = await open(olga);
   await page.goto(`${base}/#/item/${item}`);
@@ -174,6 +196,50 @@ test("an area is drawn, moved and resized by dragging, then saved", async () => 
     assert.ok(Math.abs(key[name] - expected) < 0.01, `${name} is ${key[name]}, expected ${expected}`);
   }
   assert.ok(await page.getByRole("button", { name: "Make hidden copy" }).isEnabled());
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+test("a stretch of sound picked on the curve is silent in the hidden copy", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "custody-sound-"));
+  const source = join(scratch, "talk.mp4");
+  execFileSync("ffmpeg", ["-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=10:duration=4",
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=4", "-c:a", "aac", "-pix_fmt", "yuv420p", "-y", source]);
+  const item = await uploadVideo("talk.mp4", readFileSync(source));
+
+  const { context, page, errors } = await open(olga);
+  await page.goto(`${base}/#/item/${item}`);
+  const wave = page.locator(".wave");
+  await wave.locator("path").waitFor({ state: "attached" });
+  await wave.scrollIntoViewIfNeeded();
+  const at = await wave.boundingBox();
+  await page.mouse.move(at.x + at.width * 0.25, at.y + at.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(at.x + at.width * 0.75, at.y + at.height / 2, { steps: 8 });
+  await page.mouse.up();
+  await page.getByLabel("start of stretch 1 in seconds").waitFor();
+  await page.getByRole("button", { name: "Save reviewed areas" }).click();
+  await page.getByText("Reviewed areas saved and recorded").waitFor();
+  const { reviewed } = await (await api(olga, `/api/items/${item}/regions`)).json();
+  const [span] = reviewed.sound;
+  assert.ok(Math.abs(span.from - 1) < 0.05 && Math.abs(span.to - 3) < 0.05, JSON.stringify(span));
+
+  await page.getByRole("button", { name: "Make hidden copy" }).click();
+  const { result_item } = await jobDone(item, "render");
+  const copy = join(scratch, "copy.mp4");
+  writeFileSync(copy, Buffer.from(await (await api(olga, `/api/items/${result_item}/content`)).arrayBuffer()));
+  const heard = samples(copy);
+  const [from, to] = [Math.floor(span.from * 48000), Math.ceil(span.to * 48000)];
+  assert.ok(heard.length >= 4 * 48000);
+  assert.equal(heard.subarray(from, to).findIndex((s) => s !== 0), -1, "a sample inside the stretch is not silent");
+  // The tone is still there on both sides.
+  const loudest = (part) => part.reduce((m, s) => Math.max(m, Math.abs(s)), 0);
+  assert.ok(loudest(heard.subarray(0, from)) > 2000 && loudest(heard.subarray(to, 4 * 48000)) > 2000);
+
+  // Taking the sound out is in the log like every other action.
+  const { history } = await (await api(olga, `/api/items/${item}`)).json();
+  const kinds = history.map((h) => h.entry.event.type);
+  assert.ok(kinds.includes("regions_saved") && kinds.includes("viewed"), kinds.join(" "));
   assert.deepEqual(errors, []);
   await context.close();
 });

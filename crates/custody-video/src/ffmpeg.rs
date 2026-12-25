@@ -196,6 +196,14 @@ pub struct Info {
     pub height: u32,
     pub fps: f64,
     pub seconds: f64,
+    /// The first sound track, if there is one.
+    pub audio: Option<Audio>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Audio {
+    pub rate: u32,
+    pub channels: u16,
 }
 
 pub fn probe(path: &Path) -> Result<Info> {
@@ -213,8 +221,6 @@ pub fn probe(path: &Path) -> Result<Info> {
         "json",
         "-show_streams",
         "-show_format",
-        "-select_streams",
-        "v:0",
     ]);
     input(&mut c, path);
     confine(&mut c, &[path], None)?;
@@ -230,7 +236,20 @@ pub fn probe(path: &Path) -> Result<Info> {
         .read_to_end(&mut out)?;
     process.finish()?;
     let json: serde_json::Value = serde_json::from_slice(&out)?;
-    let stream = json["streams"].get(0).context("no video stream")?;
+    let first = |kind: &str| {
+        json["streams"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|s| s["codec_type"] == kind)
+    };
+    let stream = first("video").context("no video stream")?;
+    let audio = first("audio").and_then(|s| {
+        let rate = s["sample_rate"].as_str()?.parse().ok()?;
+        let channels = u16::try_from(s["channels"].as_u64()?).ok()?;
+        ((8000..=192_000).contains(&rate) && (1..=8).contains(&channels))
+            .then_some(Audio { rate, channels })
+    });
     let number = |v: &serde_json::Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
     let (mut width, mut height) = number(&stream["width"])
         .zip(number(&stream["height"]))
@@ -269,7 +288,51 @@ pub fn probe(path: &Path) -> Result<Info> {
         height,
         fps,
         seconds,
+        audio,
     })
+}
+
+/// The first sound track as 16-bit samples, channels interleaved, starting with the video. `each`
+/// is given them in pieces that hold whole frames (one sample for every channel).
+pub fn samples(
+    source: &Path,
+    audio: Audio,
+    limits: Limits,
+    mut each: impl FnMut(&mut [i16]) -> Result<()>,
+) -> Result<()> {
+    let mut c = ffmpeg(limits);
+    input(&mut c, source);
+    // Gaps and a late start become silence, so that sample n is at n / rate seconds.
+    c.args(["-map", "0:a:0", "-af", "aresample=async=1:first_pts=0"]);
+    c.args(["-f", "s16le", "-ar", &audio.rate.to_string()]);
+    c.args(["-ac", &audio.channels.to_string(), "pipe:1"])
+        .stdout(Stdio::piped());
+    confine(&mut c, &[source], None)?;
+    let mut process = Process::start(c, limits)?;
+    let mut out = process.child.stdout.take().context("stdout")?;
+    let frame = 2 * usize::from(audio.channels);
+    let mut bytes = vec![0; frame * 4096];
+    let mut piece = Vec::with_capacity(bytes.len() / 2);
+    let mut filled = 0;
+    loop {
+        let n = out.read(&mut bytes[filled..])?;
+        filled += n;
+        if filled == bytes.len() || n == 0 {
+            piece.clear();
+            piece.extend(
+                bytes[..filled - filled % frame]
+                    .chunks_exact(2)
+                    .map(|b| i16::from_le_bytes([b[0], b[1]])),
+            );
+            each(&mut piece)?;
+            filled = 0;
+        }
+        if n == 0 {
+            break;
+        }
+    }
+    drop(out);
+    process.finish()
 }
 
 /// A smaller H.264 copy for the player, without the metadata of the original.
@@ -374,7 +437,17 @@ impl Frames {
     }
 }
 
-/// Encodes frames written to it, taking the sound of `audio_from` and none of its metadata.
+/// Where the sound of an encoded video comes from.
+#[derive(Clone, Copy)]
+pub enum Sound<'a> {
+    /// The first sound track of an evidence file, re-encoded.
+    Of(&'a Path),
+    /// Samples written by this program, kept exactly: a lossy codec would smear what is around a
+    /// silenced stretch into it.
+    Samples(&'a Path, Audio),
+}
+
+/// Encodes frames written to it, with `sound` and no metadata of the original.
 pub struct Encoder {
     process: Process,
     into: ChildStdin,
@@ -383,7 +456,7 @@ pub struct Encoder {
 impl Encoder {
     pub fn open(
         target: &Path,
-        audio_from: &Path,
+        sound: Sound,
         width: u32,
         height: u32,
         fps: f64,
@@ -401,7 +474,18 @@ impl Encoder {
             &fps.to_string(),
         ]);
         c.args(["-i", "pipe:0"]);
-        input(&mut c, audio_from);
+        let (audio_from, codec) = match sound {
+            Sound::Of(path) => {
+                input(&mut c, path);
+                (path, "aac")
+            }
+            Sound::Samples(path, audio) => {
+                c.args(["-protocol_whitelist", "file", "-f", "s16le"]);
+                c.args(["-ar", &audio.rate.to_string()]);
+                c.args(["-ac", &audio.channels.to_string(), "-i"]).arg(path);
+                (path, "flac")
+            }
+        };
         c.args([
             "-map",
             "0:v:0",
@@ -415,7 +499,9 @@ impl Encoder {
         c.args([
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
         ]);
-        c.args(["-c:a", "aac", "-movflags", "+faststart", "-f", "mp4", "-y"])
+        // FLAC in MP4 is still marked experimental by older releases of ffmpeg.
+        c.args(["-c:a", codec, "-strict", "experimental"]);
+        c.args(["-movflags", "+faststart", "-f", "mp4", "-y"])
             .arg(target);
         c.stdin(Stdio::piped());
         confine(&mut c, &[audio_from], Some(target))?;

@@ -24,6 +24,19 @@ pub struct Track {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Regions {
     pub tracks: Vec<Track>,
+    /// Stretches of the sound to take out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sound: Vec<Span>,
+}
+
+/// From and to in seconds from the start of the video.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Span {
+    pub from: f64,
+    pub to: f64,
+    /// A tone instead of silence, so that a listener knows something was taken out.
+    #[serde(default)]
+    pub beep: bool,
 }
 
 /// How long before the first and after the last key of a track its area stays hidden.
@@ -35,6 +48,16 @@ impl Regions {
             || self.tracks.iter().map(|t| t.keys.len()).sum::<usize>() > 200_000
         {
             return Err("too many areas");
+        }
+        if self.sound.len() > 2000 {
+            return Err("too many stretches of sound");
+        }
+        if !self
+            .sound
+            .iter()
+            .all(|s| s.from >= 0.0 && s.from < s.to && s.to <= crate::ffmpeg::MAX_SECONDS)
+        {
+            return Err("a stretch of sound must end after it starts");
         }
         for track in &self.tracks {
             if track.keys.is_empty()
@@ -132,6 +155,7 @@ impl Tracker {
     pub fn finish(self) -> Regions {
         Regions {
             tracks: self.tracks,
+            sound: Vec::new(),
         }
     }
 }

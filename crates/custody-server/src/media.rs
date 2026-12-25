@@ -80,6 +80,16 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| anyhow::anyhow!(e))??)
 }
 
+/// What the name of a redacted copy says about it.
+fn taken_out(regions: &Regions) -> &'static str {
+    let faces = regions.tracks.iter().any(|t| t.on);
+    match (faces, !regions.sound.is_empty()) {
+        (true, true) => "faces and sound hidden",
+        (false, true) => "sound removed",
+        _ => "faces hidden",
+    }
+}
+
 fn derived_key(item: &str, name: &str) -> Key {
     Key::from(format!("derived/{item}/{name}"))
 }
@@ -270,7 +280,8 @@ impl App {
         let source = self.materialize(item, size, &scratch).await?;
         let output = scratch.0.join("hidden.mp4");
         let target = output.clone();
-        blocking(move || redact::render(&source, &target, &regions, Limits::default())).await?;
+        let drawn = regions.clone();
+        blocking(move || redact::render(&source, &target, &drawn, Limits::default())).await?;
 
         let id = crate::new_id();
         let mut file = tokio::fs::File::open(&output).await.map_err(io)?;
@@ -308,7 +319,7 @@ impl App {
         let (retain_until, source_root): (Option<String>, String) = (row.get(0), row.get(1));
         let stem = name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s);
         let record = FileRecord {
-            name: format!("{stem} (faces hidden).mp4"),
+            name: format!("{stem} ({}).mp4", taken_out(&regions)),
             media_type: "video/mp4".into(),
             size: total,
             chunk_size: CHUNK_SIZE,
@@ -474,8 +485,8 @@ pub async fn save_regions(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The preview or thumbnail, only if it is the one the log recorded.
-async fn derived(app: &App, who: &Principal, id: &str, name: &str) -> Result<Response> {
+/// The preview or thumbnail, only if it is the one the log recorded, and the case of the item.
+async fn derived(app: &App, who: &Principal, id: &str, name: &str) -> Result<(String, Vec<u8>)> {
     let item = app.item(who, id, Action::ViewContent).await?;
     if item.deleted_at.is_some() {
         return Err(Error::NotFound);
@@ -498,9 +509,9 @@ async fn derived(app: &App, who: &Principal, id: &str, name: &str) -> Result<Res
         })
         .ok_or(Error::NotFound)?;
     drop(db);
-    let (expected, media, what) = match name {
-        "preview.mp4" => (preview, "video/mp4", "preview"),
-        _ => (thumbnail, "image/jpeg", "thumbnail"),
+    let (expected, what) = match name {
+        "preview.mp4" => (preview, "preview"),
+        _ => (thumbnail, "thumbnail"),
     };
     let data = app
         .chunks
@@ -512,7 +523,19 @@ async fn derived(app: &App, who: &Principal, id: &str, name: &str) -> Result<Res
     if hex::encode(Sha256::digest(&data)) != expected {
         return Err(Error::Integrity(format!("the {what} of {id} was changed")));
     }
-    app.record_view(who, &item.case, Some(id), what).await?;
+    Ok((item.case, data.to_vec()))
+}
+
+async fn show(
+    app: &App,
+    who: &Principal,
+    id: &str,
+    name: &str,
+    what: &str,
+    media: &'static str,
+) -> Result<Response> {
+    let (case, data) = derived(app, who, id, name).await?;
+    app.record_view(who, &case, Some(id), what).await?;
     Ok((
         [
             (header::CONTENT_TYPE, media),
@@ -529,7 +552,7 @@ pub async fn preview(
     who: Principal,
     Path(id): Path<String>,
 ) -> Result<Response> {
-    derived(&app, &who, &id, "preview.mp4").await
+    show(&app, &who, &id, "preview.mp4", "preview", "video/mp4").await
 }
 
 pub async fn thumbnail(
@@ -537,5 +560,24 @@ pub async fn thumbnail(
     who: Principal,
     Path(id): Path<String>,
 ) -> Result<Response> {
-    derived(&app, &who, &id, "thumbnail.jpg").await
+    show(&app, &who, &id, "thumbnail.jpg", "thumbnail", "image/jpeg").await
+}
+
+/// Points of the loudness curve.
+const PEAKS: usize = 1200;
+
+/// How loud the preview is along its length. It says when people spoke, so it is recorded.
+pub async fn waveform(
+    State(app): State<Arc<App>>,
+    who: Principal,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    let (case, data) = derived(&app, &who, &id, "preview.mp4").await?;
+    let scratch = Scratch::new()?;
+    let source = scratch.0.join("preview.mp4");
+    tokio::fs::write(&source, data).await.map_err(io)?;
+    let (seconds, peaks) =
+        blocking(move || redact::peaks(&source, PEAKS, Limits::default())).await?;
+    app.record_view(&who, &case, Some(&id), "sound").await?;
+    Ok(Json(json!({ "seconds": seconds, "peaks": peaks })))
 }
