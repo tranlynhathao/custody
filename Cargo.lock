@@ -565,6 +565,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "custody-record"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "clap",
+ "custody-core",
+ "hex",
+ "rand 0.9.5",
+ "reqwest",
+ "serde",
+]
+
+[[package]]
 name = "custody-server"
 version = "0.1.0"
 dependencies = [
@@ -2394,6 +2408,7 @@ checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "h2",

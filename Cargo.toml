@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/custody-core", "crates/custody-cli", "crates/custody-server", "crates/custody-video", "crates/custody-witness"]
+members = ["crates/custody-core", "crates/custody-cli", "crates/custody-server", "crates/custody-video", "crates/custody-witness", "crates/custody-record"]
 
 [workspace.package]
 version = "0.1.0"

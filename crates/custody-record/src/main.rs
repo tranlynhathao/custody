@@ -1,0 +1,373 @@
+//! A stand-in for a body camera. ffmpeg cuts what it records into pieces of one second; each
+//! piece is signed as it appears, chained to the one before, kept on disk and sent on. Pull the
+//! plug or the network at any moment: what was signed stays provable and can be sent later.
+//!
+//! The key is a file. A real camera would keep it in a chip that signs and never gives it out.
+
+use anyhow::{bail, ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use clap::{Parser, Subcommand};
+use custody_core::camera::{sha256_hex, Chain, Link};
+use custody_core::note::NoteSigner;
+use reqwest::blocking::Client;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Parser)]
+#[command(version, about = "Record footage that is signed second by second")]
+struct Cli {
+    #[command(subcommand)]
+    command: Do,
+}
+
+#[derive(clap::Args)]
+struct Service {
+    /// Address of the service.
+    #[arg(long, env = "CUSTODY_SERVER")]
+    server: String,
+    /// Sign-in token of the officer who wears the camera.
+    #[arg(long, env = "CUSTODY_TOKEN", hide_env_values = true)]
+    token: String,
+    /// Stop trying after this many seconds without an answer; `send` carries on later.
+    #[arg(long, default_value_t = 60)]
+    give_up: u64,
+}
+
+#[derive(Subcommand)]
+enum Do {
+    /// Make a key for a camera and print the public half, which the service is given.
+    Keygen {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        key: PathBuf,
+    },
+    /// Record into the spool and send as it goes.
+    Record {
+        #[command(flatten)]
+        service: Service,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        case: String,
+        #[arg(long, default_value = "camera.ts")]
+        name: String,
+        /// Where signed seconds wait until they are sent.
+        #[arg(long)]
+        spool: PathBuf,
+        /// A video to play as the camera's picture; a test pattern and a tone without it.
+        #[arg(long)]
+        source: Option<PathBuf>,
+        /// Stop after this many seconds.
+        #[arg(long)]
+        seconds: Option<u32>,
+    },
+    /// Send what a stopped camera left in the spool.
+    Send {
+        #[command(flatten)]
+        service: Service,
+        #[arg(long)]
+        spool: PathBuf,
+        /// Also tell the service that no more will come, so that it makes an item of it.
+        #[arg(long)]
+        finish: bool,
+    },
+}
+
+fn main() -> Result<()> {
+    match Cli::parse().command {
+        Do::Keygen { name, key } => keygen(&name, &key),
+        Do::Record {
+            service,
+            key,
+            case,
+            name,
+            spool,
+            source,
+            seconds,
+        } => record(&service, &key, &case, &name, &spool, source, seconds),
+        Do::Send {
+            service,
+            spool,
+            finish,
+        } => {
+            let mut left = 0;
+            for entry in
+                fs::read_dir(&spool).with_context(|| format!("no spool at {}", spool.display()))?
+            {
+                let dir = entry?.path();
+                if dir.join("case").exists() {
+                    left += usize::from(!send(&service, &dir, finish, &AtomicBool::new(true))?);
+                }
+            }
+            ensure!(
+                left == 0,
+                "{left} recordings could not be sent; they stay in the spool"
+            );
+            Ok(())
+        }
+    }
+}
+
+fn keygen(name: &str, path: &Path) -> Result<()> {
+    let seed: [u8; 32] = rand::random();
+    let signer = NoteSigner::new(name, seed).context("the name has no spaces or plus signs")?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("create {}", path.display()))?;
+    writeln!(file, "{name}\n{}", hex::encode(seed))?;
+    println!("{}", signer.verifier().encode());
+    Ok(())
+}
+
+fn signer(path: &Path) -> Result<NoteSigner> {
+    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let (name, seed) = text.trim().split_once('\n').context("not a camera key")?;
+    let seed = hex::decode(seed)?
+        .try_into()
+        .ok()
+        .context("not a camera key")?;
+    Ok(NoteSigner::new(name, seed)?)
+}
+
+/// Written whole or not at all, and on the disk before anything else happens.
+fn keep(path: &Path, data: &[u8]) -> Result<()> {
+    let part = path.with_extension("part");
+    let mut file = fs::File::create(&part)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    fs::rename(part, path)?;
+    fs::File::open(path.parent().context("in a folder")?)?.sync_all()?;
+    Ok(())
+}
+
+fn piece(dir: &Path, seq: u32, kind: &str) -> PathBuf {
+    dir.join(format!("{seq:06}.{kind}"))
+}
+
+/// Signs the next second and puts its footage and link in the spool.
+fn sign(
+    dir: &Path,
+    camera: &NoteSigner,
+    chain: &mut Chain,
+    id: &str,
+    footage: &[u8],
+) -> Result<()> {
+    let seq = chain.links;
+    let note = Link {
+        recording: id.to_string(),
+        seq,
+        time_ms: SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64,
+        size: footage.len() as u64,
+        sha256: sha256_hex(footage),
+        prev: (seq > 0).then(|| chain.head.clone()),
+        last: footage.is_empty(),
+    }
+    .sign(camera);
+    chain
+        .push(&note, &camera.verifier())
+        .map_err(|why| anyhow::anyhow!("link {seq} {why}"))?;
+    // The footage first: a link must never be on disk without what it signed.
+    keep(&piece(dir, seq, "ts"), footage)?;
+    keep(&piece(dir, seq, "link"), note.as_bytes())
+}
+
+fn ffmpeg(source: Option<PathBuf>, seconds: Option<u32>, dir: &Path) -> Command {
+    let mut command = Command::new("ffmpeg");
+    command.args(["-nostdin", "-loglevel", "error", "-re"]);
+    match source {
+        Some(file) => command.arg("-i").arg(file),
+        None => command.args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=15",
+            "-re",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100",
+        ]),
+    };
+    if let Some(seconds) = seconds {
+        command.args(["-t", &seconds.to_string()]);
+    }
+    command
+        .args([
+            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+        ])
+        // A frame that stands alone at each whole second, so that the cut falls there.
+        .args([
+            "-force_key_frames",
+            "expr:gte(t,n_forced)",
+            "-sc_threshold",
+            "0",
+        ])
+        .args(["-c:a", "aac", "-f", "segment", "-segment_time", "1"])
+        .args(["-segment_time_delta", "0.05", "-segment_format", "mpegts"])
+        // The name of each piece is printed once the piece is complete.
+        .args(["-segment_list", "pipe:1", "-segment_list_type", "flat"])
+        .arg(dir.join("cut%06d.ts"))
+        .stdout(Stdio::piped());
+    command
+}
+
+fn record(
+    service: &Service,
+    key: &Path,
+    case: &str,
+    name: &str,
+    spool: &Path,
+    source: Option<PathBuf>,
+    seconds: Option<u32>,
+) -> Result<()> {
+    let camera = signer(key)?;
+    let id = hex::encode(rand::random::<[u8; 16]>());
+    let dir = spool.join(&id);
+    fs::create_dir_all(&dir)?;
+    keep(&dir.join("camera"), camera.verifier().encode().as_bytes())?;
+    keep(&dir.join("name"), name.as_bytes())?;
+    keep(&dir.join("case"), case.as_bytes())?;
+    println!("recording {id}");
+
+    let stopped = AtomicBool::new(false);
+    let sent = std::thread::scope(|threads| {
+        // Sending goes on beside recording, and recording never waits for it.
+        let sender = threads.spawn(|| send(service, &dir, false, &stopped));
+        let recorded = (|| {
+            let mut child = ffmpeg(source, seconds, &dir)
+                .spawn()
+                .context("run ffmpeg")?;
+            let mut chain = Chain::default();
+            let pieces = BufReader::new(child.stdout.take().context("piped")?);
+            for line in pieces.lines() {
+                let line = line?;
+                let cut = dir.join(Path::new(&line).file_name().context("a file name")?);
+                let footage = fs::read(&cut)?;
+                if !footage.is_empty() {
+                    sign(&dir, &camera, &mut chain, &id, &footage)?;
+                }
+                fs::remove_file(cut)?;
+            }
+            ensure!(child.wait()?.success(), "ffmpeg failed");
+            ensure!(chain.links > 0, "nothing was recorded");
+            sign(&dir, &camera, &mut chain, &id, &[])
+        })();
+        stopped.store(true, Ordering::Release);
+        let sent = sender.join().expect("the sender does not panic");
+        recorded.and(sent)
+    })?;
+    ensure!(
+        sent,
+        "recorded, but not all of it was sent: run `custody-record send` later"
+    );
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct Progress {
+    next: u32,
+    item: Option<String>,
+}
+
+/// Sends the signed seconds of one recording that the service does not have. Returns false when
+/// the service could not be reached for too long; once `stopped`, returns when all is sent.
+fn send(service: &Service, dir: &Path, finish: bool, stopped: &AtomicBool) -> Result<bool> {
+    let read = |name: &str| {
+        fs::read_to_string(dir.join(name)).with_context(|| format!("no {name} in the spool"))
+    };
+    let (case, camera, name) = (read("case")?, read("camera")?, read("name")?);
+    let id = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("a recording folder")?;
+    let server = service.server.trim_end_matches('/');
+    let client = Client::builder().timeout(Duration::from_secs(30)).build()?;
+    let mut answered = Instant::now();
+    let mut next = None;
+    loop {
+        // Looked at before the spool is read: what was signed before the stop is then seen.
+        let no_more = stopped.load(Ordering::Acquire);
+        let attempt = (|| -> Result<Option<Progress>, reqwest::Error> {
+            let at = match next {
+                Some(at) => at,
+                None => {
+                    let state = client
+                        .get(format!("{server}/api/recordings/{id}"))
+                        .bearer_auth(&service.token)
+                        .send()?;
+                    match state.status() {
+                        reqwest::StatusCode::NOT_FOUND => 0,
+                        _ => state.error_for_status()?.json::<Progress>()?.next,
+                    }
+                }
+            };
+            next = Some(at);
+            let (Ok(note), Ok(footage)) = (
+                fs::read(piece(dir, at, "link")),
+                fs::read(piece(dir, at, "ts")),
+            ) else {
+                return Ok(None);
+            };
+            let progress: Progress = client
+                .put(format!("{server}/api/cases/{case}/recordings/{id}/{at}"))
+                .bearer_auth(&service.token)
+                .header("custody-link", B64.encode(note))
+                .header("custody-camera", B64.encode(&camera))
+                .header("custody-name", B64.encode(&name))
+                .body(footage)
+                .send()?
+                .error_for_status()?
+                .json()?;
+            next = Some(progress.next);
+            Ok(Some(progress))
+        })();
+        match attempt {
+            Ok(Some(progress)) => {
+                answered = Instant::now();
+                if let Some(item) = progress.item {
+                    println!("received as item {item}");
+                    return Ok(true);
+                }
+            }
+            Ok(None) if no_more => {
+                if finish && next.is_some_and(|n| n > 0) {
+                    let done: Progress = client
+                        .post(format!("{server}/api/recordings/{id}/finish"))
+                        .bearer_auth(&service.token)
+                        .send()?
+                        .error_for_status()?
+                        .json()?;
+                    if let Some(item) = done.item {
+                        println!("received as item {item}");
+                    }
+                }
+                return Ok(true);
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            // Refused is final; an answer that did not come is tried again.
+            Err(e)
+                if e.status()
+                    .is_some_and(|s| s.is_client_error() && s.as_u16() != 409) =>
+            {
+                bail!("the service refused: {e}")
+            }
+            Err(e) => {
+                if answered.elapsed() > Duration::from_secs(service.give_up) {
+                    eprintln!("no answer from the service: {e}");
+                    return Ok(false);
+                }
+                next = None;
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+    }
+}
