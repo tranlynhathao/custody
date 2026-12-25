@@ -114,6 +114,7 @@ pub async fn create(
         items.push(BundleItem {
             item: id.clone(),
             path,
+            links: Vec::new(),
         });
         let event = Event::Exported {
             export_id: export_id.clone(),

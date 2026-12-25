@@ -46,7 +46,10 @@ fn events() -> Vec<Event> {
         root: hex::encode(d.root),
     };
     vec![
-        Event::Received { file },
+        Event::Received {
+            file,
+            capture: None,
+        },
         Event::Viewed {
             what: "content".into(),
         },
@@ -79,6 +82,7 @@ fn bundle() -> Bundle {
         items: vec![BundleItem {
             item: "video1".into(),
             path: Some("content/video1".into()),
+            links: vec![],
         }],
         consistency: vec![],
     }

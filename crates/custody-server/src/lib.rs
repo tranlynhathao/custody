@@ -313,7 +313,7 @@ impl App {
         let recorded = row
             .and_then(|r| custody_core::entry::Entry::decode(r.get(0)))
             .and_then(|e| match e.event {
-                Event::Received { file } | Event::Derived { file, .. } => Some(file.root),
+                Event::Received { file, .. } | Event::Derived { file, .. } => Some(file.root),
                 _ => None,
             })
             .ok_or_else(|| Error::Integrity(format!("the log has no record of {item}")))?;

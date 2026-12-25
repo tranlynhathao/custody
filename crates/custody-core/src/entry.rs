@@ -30,6 +30,18 @@ pub struct FileRecord {
     pub root: String,
 }
 
+/// What the service saw of the camera's signatures when a recording came in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capture {
+    /// The verifier key of the camera.
+    pub camera: String,
+    /// SHA-256 of the newest link of the chain.
+    pub head: String,
+    pub seconds: u32,
+    /// The camera closed the recording; false when it was cut off.
+    pub closed: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
@@ -46,6 +58,9 @@ pub enum Event {
     },
     Received {
         file: FileRecord,
+        /// Present when the file was signed second by second as a camera recorded it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capture: Option<Capture>,
     },
     /// A new file made from another item, such as a blurred copy.
     Derived {

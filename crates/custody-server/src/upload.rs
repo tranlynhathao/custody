@@ -331,7 +331,7 @@ impl App {
             policy: kind,
             until: retain_until,
         };
-        for event in [Event::Received { file }, retention] {
+        for event in [Event::Received { file, capture }, retention] {
             let draft = Draft {
                 actor: actor.clone(),
                 case: case.clone(),
