@@ -16,7 +16,7 @@ fn row(r: Rect, score: f32) -> serde_json::Value {
 fn main() -> anyhow::Result<()> {
     let mut yolox = PersonDetector::shipped()?;
     yolox.square = false;
-    let plates = PlateDetector::new(0.2)?;
+    let plates = PlateDetector::new(0.05)?;
     let writing = TextDetector::new(0.3)?;
     let whole = Rect {
         x: 0.0,
@@ -52,7 +52,7 @@ fn main() -> anyhow::Result<()> {
             line[format!("plates_{side}_ms")] = (started.elapsed().as_secs_f64() * 1000.0).into();
         }
         // The same two networks on each vehicle, enlarged.
-        for side in [320, 640] {
+        for side in [640, 960] {
             let (mut near, mut words) = (Vec::new(), Vec::new());
             let (mut near_ms, mut words_ms) = (0.0, 0.0);
             for vehicle in found[1].iter().take(20) {
