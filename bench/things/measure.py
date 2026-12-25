@@ -117,10 +117,10 @@ def measure(records, areas):
     for record in records:
         mask = np.zeros((grid, grid), bool)
         for a in areas(record):
-            mask[cells(*grown(*a))] = True
+            mask[cells(*grown(*a[:4]))] = True
         real = np.zeros((grid, grid), bool)
         for f in record["truth"]:
-            real[cells(*grown(*f))] = True
+            real[cells(*grown(*f[:4]))] = True
         outside += (mask & ~real).mean()
         for f in record["truth"]:
             left.append((round(f[3] * record["height"]), mask[cells(*f)].mean() < COVERED))
@@ -151,7 +151,7 @@ def table(rows):
     out = ["| | Things | Left visible | under 32 px | 32 to 95 px | 96 px and over | Hidden that is no annotated thing |",
            "|---|---|---|---|---|---|---|"]
     for name, m in rows:
-        cells = " | ".join(f"{100 * m[k][0]:.1f} %" for k in ("all", "small", "middle", "large"))
+        cells = " | ".join(f"{100 * m[k][0]:.1f} %" if m[k][1] else "-" for k in ("all", "small", "middle", "large"))
         out.append(f"| {name} | {m['all'][1]} | {cells} | {100 * m['outside']:.1f} % |")
     return out
 

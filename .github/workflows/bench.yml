@@ -18,6 +18,7 @@ jobs:
       - run: python3 bench/things/measure.py run --data "$RUNNER_TEMP/things"
       - run: pip install numpy==2.* && python3 bench/things/measure.py report --data "$RUNNER_TEMP/things"
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: things
           path: |
