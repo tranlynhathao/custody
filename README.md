@@ -6,6 +6,8 @@ A chain of custody for video evidence. A court should be able to check that a fi
 
 ![An item in the web application: a video with the areas to hide drawn on it and their timeline below](docs/images/item.png)
 
+The people in the footage are computer-generated; no real person appears in this repository's videos or pictures.
+
 ## What it does
 
 - **Log.** Files are hashed as a Merkle tree over 1 MiB chunks. Every action, reads included, is an entry in an append-only log as in [RFC 6962](https://www.rfc-editor.org/rfc/rfc6962) / [RFC 9162](https://www.rfc-editor.org/rfc/rfc9162); checkpoints are [C2SP signed notes](https://c2sp.org/tlog-checkpoint) (Ed25519).
@@ -104,4 +106,4 @@ scripts/make-sample.sh                  # rebuild the demo bundle against a runn
 
 ## Licence
 
-[Apache-2.0](LICENSE). The face model is [MIT](crates/custody-video/model/LICENSE); the demo footage is [CC0](demo/footage/SOURCE.md).
+[Apache-2.0](LICENSE). The face model is [MIT](crates/custody-video/model/LICENSE); the demo footage is [computer-generated](demo/footage/SOURCE.md), with avatars under MIT.

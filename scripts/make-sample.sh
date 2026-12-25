@@ -8,7 +8,7 @@ url=${CUSTODY_URL:-http://127.0.0.1:8080}
 data=${CUSTODY_DATA:?set CUSTODY_DATA to the data directory of the running service}
 server=${CUSTODY_SERVER:-cargo run -q -p custody-server --}
 work=$(mktemp -d "${TMPDIR:-/tmp}/custody.XXXXXX")
-footage=demo/footage/madrid-retiro.mp4
+footage=demo/footage/park.mp4
 
 token() { $server dev-token --data "$data" --user "$1" ${2:+--role "$2"}; }
 sam=$(token sam supervisor) olga=$(token olga) auditor=$(token audrey auditor)
@@ -29,7 +29,7 @@ json "$sam" -d '{"id":"2026-0412","kind":"incident","title":"Disturbance by the 
 json "$sam" -X PUT -d '{"role":"contributor"}' "$url/api/cases/2026-0412/members/olga"
 location=$(as "$olga" -D - -o /dev/null -X POST -H 'Tus-Resumable: 1.0.0' \
   -H "Upload-Length: $(wc -c <"$footage" | tr -d ' ')" \
-  -H "Upload-Metadata: case $(b64 2026-0412),filename $(b64 'unit-7 retiro.mp4'),filetype $(b64 video/mp4)" \
+  -H "Upload-Metadata: case $(b64 2026-0412),filename $(b64 'unit-7 boating-lake.mp4'),filetype $(b64 video/mp4)" \
   "$url/uploads" | tr -d '\r' | awk 'tolower($1) == "location:" {print $2}')
 as "$olga" -X PATCH -H 'Tus-Resumable: 1.0.0' -H 'Upload-Offset: 0' -H 'Content-Type: application/offset+octet-stream' \
   --data-binary "@$footage" "$url$location"

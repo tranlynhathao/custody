@@ -8,6 +8,10 @@ const SIDE: usize = 640;
 const MODEL: &[u8] = include_bytes!("../model/face_detection_yunet_2023mar.onnx");
 const STRIDES: [usize; 3] = [8, 16, 32];
 
+/// The score the service asks for. Low on purpose: a person removes a wrong area with one click,
+/// while a missed face is a disclosed identity. The measurement is in `bench/faces`.
+pub const THRESHOLD: f32 = 0.3;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Face {
     pub rect: Rect,

@@ -14,7 +14,7 @@ use axum::Json;
 use custody_core::content::CHUNK_SIZE;
 use custody_core::entry::{Entry, Event, FileRecord};
 use custody_core::merkle::leaf_hash;
-use custody_video::detect::Detector;
+use custody_video::detect::{self, Detector};
 use custody_video::ffmpeg::{self, Limits};
 use custody_video::redact;
 use custody_video::track::Regions;
@@ -26,9 +26,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// Low on purpose: a person removes a wrong area with one click, while a missed face is a
-/// disclosed identity. The measurement is in `bench/faces`.
-const THRESHOLD: f32 = 0.3;
 const SERVICE: &str = "service";
 
 #[derive(Clone, Copy)]
@@ -239,7 +236,7 @@ impl App {
         let scratch = Scratch::new()?;
         let source = self.materialize(item, size, &scratch).await?;
         let regions = blocking(move || {
-            redact::find_faces(&source, &Detector::new(THRESHOLD, true)?, Limits::default())
+            redact::find_faces(&source, &Detector::new(detect::THRESHOLD, true)?, Limits::default())
         })
         .await?;
         let db = self.db.get().await?;

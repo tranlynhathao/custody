@@ -2,8 +2,11 @@ name: ci
 
 on:
   push:
-    branches: [main]
   pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -30,6 +33,8 @@ jobs:
       - run: cargo test --workspace --locked -- --include-ignored
         env:
           CUSTODY_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+      # How often the detector finds the computer-generated faces, printed for the record.
+      - run: cargo test -p custody-video --locked --test footage -- --nocapture
       - run: cargo build -p custody-cli --locked && node demo/test.mjs target/debug/custody
 
   compose:
