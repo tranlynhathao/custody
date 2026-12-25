@@ -7,7 +7,8 @@ use axum::body::{Body, Bytes};
 use axum::http::{Request, StatusCode};
 use axum::Router;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use custody_core::bundle::{chunk_sizes, verify, Bundle, Options, Report};
+use custody_core::bundle::{chunk_sizes, piece_sizes, verify, Bundle, Options, Report};
+use custody_core::camera::Pieces;
 use custody_core::content::digest;
 use custody_core::note::NoteSigner;
 use custody_server::auth::{Auth, DevIssuer};
@@ -272,6 +273,14 @@ pub fn check(bundle: &Bundle, files: &BTreeMap<String, Vec<u8>>, seen: Option<&s
         .iter()
         .map(|(id, data)| (id.clone(), digest(data, sizes[id]).unwrap()))
         .collect();
+    let pieces = piece_sizes(bundle)
+        .into_iter()
+        .filter_map(|(id, sizes)| {
+            let mut pieces = Pieces::new(&sizes);
+            pieces.update(files.get(&id)?);
+            Some((id, pieces.finish()))
+        })
+        .collect();
     let key = signer().verifier().encode();
     verify(
         bundle,
@@ -279,6 +288,7 @@ pub fn check(bundle: &Bundle, files: &BTreeMap<String, Vec<u8>>, seen: Option<&s
         &Options {
             pinned_key: Some(&key),
             seen_checkpoint: seen,
+            pieces: Some(&pieces),
             ..Default::default()
         },
     )

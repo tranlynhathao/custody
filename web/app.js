@@ -523,7 +523,7 @@ function history(data) {
   const body = el("tbody");
   const summary = el("p", { class: "muted" }, "Checking proofs…");
   const describe = ({ type, ...rest }) => Object.entries(rest)
-    .map(([k, v]) => `${k}: ${typeof v === "object" && v ? `${v.name}, ${bytes(v.size)}` : v === null ? "none" : String(v).length > 20 ? `${String(v).slice(0, 16)}…` : v}`)
+    .map(([k, v]) => k === "capture" ? `signed by the camera: ${v.seconds} s${v.closed ? "" : ", cut off"}` : `${k}: ${typeof v === "object" && v ? `${v.name}, ${bytes(v.size)}` : v === null ? "none" : String(v).length > 20 ? `${String(v).slice(0, 16)}…` : v}`)
     .join(" · ");
   checkHistory(data).then(({ now, proven, grew, key }) => {
     const ok = proven.every(Boolean) && grew;
