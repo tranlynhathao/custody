@@ -182,3 +182,24 @@ async fn two_witnesses_of_three_are_enough_when_two_are_asked_for() {
         );
     }
 }
+
+/// More readers at once than the service has database connections, all of them needing the
+/// witness's turn.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Postgres"]
+async fn many_readers_of_history_do_not_use_up_the_connections() {
+    let (url, key) = witness().await;
+    let s = Arc::new(service_with(vec![(url, key)]).await);
+    s.case("c1").await;
+    let id = s.upload("c1", &footage(3000)).await;
+    let readers: Vec<_> = (0..60)
+        .map(|_| {
+            let (s, path) = (s.clone(), format!("/api/items/{id}"));
+            tokio::spawn(async move { s.call("GET", &path, "olga", None).await.status })
+        })
+        .collect();
+    for reader in readers {
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(20), reader).await;
+        assert_eq!(answered.expect("no reader hangs").unwrap(), StatusCode::OK);
+    }
+}

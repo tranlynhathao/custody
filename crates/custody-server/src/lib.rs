@@ -95,6 +95,9 @@ impl App {
         let manager = deadpool_postgres::Manager::new(pg, tokio_postgres::NoTls);
         let db = deadpool_postgres::Pool::builder(manager)
             .max_size(16)
+            // A request that cannot have a connection fails; it does not wait for ever.
+            .wait_timeout(Some(std::time::Duration::from_secs(30)))
+            .runtime(deadpool_postgres::Runtime::Tokio1)
             .build()?;
         let mut client = db.get().await.context("connect to the database")?;
         let tables = shared::hold(&mut client, shared::SCHEMA).await?;

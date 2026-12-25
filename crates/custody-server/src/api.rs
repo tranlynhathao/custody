@@ -272,10 +272,12 @@ pub async fn item(
     let item = app.item(&who, &id, Action::ViewHistory).await?;
     app.record_view(&who, &item.case, Some(&id), "history")
         .await?;
-    let db = app.db.get().await?;
+    // The turn comes first: a request that waits for it must not be holding a connection that
+    // whoever has the turn may need.
     let mut turn = app.witnesses.turn().await;
     let mut held = app.db.get().await?;
     let _others = crate::shared::hold(&mut held, crate::shared::WITNESSES).await?;
+    let db = app.db.get().await?;
     let log = app.ledger.writer(&db).await?;
     let size = log.tree().len();
     let rows = db
