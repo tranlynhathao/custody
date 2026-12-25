@@ -268,6 +268,16 @@ pub fn unpack(tar: &[u8]) -> (Bundle, BTreeMap<String, Vec<u8>>) {
 
 /// What `custody verify` would say, with the log key pinned.
 pub fn check(bundle: &Bundle, files: &BTreeMap<String, Vec<u8>>, seen: Option<&str>) -> Report {
+    check_by(&signer().verifier().encode(), bundle, files, seen)
+}
+
+/// The same for a service with another log key.
+pub fn check_by(
+    key: &str,
+    bundle: &Bundle,
+    files: &BTreeMap<String, Vec<u8>>,
+    seen: Option<&str>,
+) -> Report {
     let sizes = chunk_sizes(bundle);
     let contents = files
         .iter()
@@ -281,12 +291,11 @@ pub fn check(bundle: &Bundle, files: &BTreeMap<String, Vec<u8>>, seen: Option<&s
             Some((id, pieces.finish()))
         })
         .collect();
-    let key = signer().verifier().encode();
     verify(
         bundle,
         &contents,
         &Options {
-            pinned_key: Some(&key),
+            pinned_key: Some(key),
             seen_checkpoint: seen,
             pieces: Some(&pieces),
             ..Default::default()

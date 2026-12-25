@@ -7,7 +7,7 @@ mod common;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use common::*;
-use custody_core::bundle::{Bundle, Status};
+use custody_core::bundle::{Bundle, Report, Status};
 use custody_core::camera::{sha256_hex, Link};
 use custody_core::entry::{Capture, Entry, Event};
 use custody_core::note::NoteSigner;
@@ -144,6 +144,12 @@ impl World {
         command
     }
 
+    /// What `custody verify` says, with this service's log key and the camera's pinned.
+    fn check(&self, bundle: &Bundle, files: &BTreeMap<String, Vec<u8>>) -> Report {
+        let log = std::fs::read_to_string(self.data.join("log.pub")).unwrap();
+        check_by(&log, bundle, files, None)
+    }
+
     async fn export(&self, item: &str) -> (Bundle, BTreeMap<String, Vec<u8>>) {
         let sam = self.token("sam", Some("supervisor"));
         let http = reqwest::Client::new();
@@ -205,7 +211,7 @@ async fn recorded_without_a_network_it_arrives_when_the_network_is_back() {
 
     let item = item_in(&out.stdout);
     let (bundle, files) = world.export(&item).await;
-    let report = check(&bundle, &files, None);
+    let report = world.check(&bundle, &files);
     assert!(report.ok(), "{:?}", report.findings);
     assert!(report
         .findings
@@ -257,7 +263,7 @@ async fn when_the_power_is_cut_what_was_signed_is_still_proven() {
     );
     let item = item_in(&out.stdout);
     let (bundle, files) = world.export(&item).await;
-    let report = check(&bundle, &files, None);
+    let report = world.check(&bundle, &files);
     assert!(report.ok(), "{:?}", report.findings);
     let capture = capture(&bundle);
     assert!(!capture.closed && capture.seconds >= 3, "{capture:?}");
@@ -335,7 +341,7 @@ async fn the_service_takes_only_what_follows_and_is_signed_by_a_known_camera() {
         .await
         .unwrap();
     let (bundle, files) = world.export(state["item"].as_str().unwrap()).await;
-    let report = check(&bundle, &files, None);
+    let report = world.check(&bundle, &files);
     assert!(report.ok(), "{:?}", report.findings);
     assert_eq!(files.values().next().unwrap(), b"firstsecond");
 }
