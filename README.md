@@ -11,12 +11,12 @@ The people in the footage are computer-generated; no real person appears in this
 ## What it does
 
 - **Log.** Files are hashed as a Merkle tree over 1 MiB chunks. Every action, reads included, is an entry in an append-only log as in [RFC 6962](https://www.rfc-editor.org/rfc/rfc6962) / [RFC 9162](https://www.rfc-editor.org/rfc/rfc9162); checkpoints are [C2SP signed notes](https://c2sp.org/tlog-checkpoint) (Ed25519).
-- **Witnesses.** Other services with keys of their own cosign a checkpoint only if the log has grown from the last one they saw, as in [C2SP `tlog-witness`](https://c2sp.org/tlog-witness) with [`cosignature/v1`](https://c2sp.org/tlog-cosignature). Whoever holds the log key can sign a rewritten history; they cannot get these signatures for it. An export waits for them (all, or k of n) and hands out nothing without.
+- **Witnesses.** Services with keys of their own cosign a checkpoint only if the log grew from the last one they saw ([C2SP `tlog-witness`](https://c2sp.org/tlog-witness)): whoever holds the log key can sign a rewritten history, but cannot get these signatures for it. An export waits for them (all, or k of n) and hands out nothing without.
 - **Offline verification.** `custody verify` checks an exported bundle with no server: signature, inclusion, history, export, files. A second verifier in JavaScript fails the same checks on the same altered bundles.
-- **Service.** Uploads follow [tus 1.0](https://tus.io/protocols/resumable-upload) and resume after a broken connection. Sign-in by OIDC access tokens, roles per case in [one place](crates/custody-server/src/policy.rs), Postgres, an S3-compatible store whose chunks are checked before they are sent.
-- **Redaction.** [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) (MIT) looks for faces and [YOLOX-s](https://github.com/Megvii-BaseDetection/YOLOX) (Apache-2.0) for people, both in pure Rust, and every person's head is hidden whether or not a face is seen. A person corrects the areas, picks stretches of sound on its curve to silence or beep (every sample of them replaced: [ffmpeg.rs](crates/custody-video/tests/ffmpeg.rs)), and the copy is a new item the log ties to the original.
-- **Untrusted files.** ffmpeg runs limited and, on Linux, jailed: Landlock leaves it its input, its output and the system libraries, and seccomp refuses it sockets, tracing and mounting ([jail.rs](crates/custody-video/tests/jail.rs) shows that outside files and connections are refused).
-- **Two instances.** Start a second `custody-server serve` on the same database, store and key directory: one of them writes to the log at a time, and when one is killed, halfway through a write included, the other carries on with the same unbroken log ([instances.rs](crates/custody-server/tests/instances.rs)).
+- **Service.** Resumable uploads ([tus 1.0](https://tus.io/protocols/resumable-upload)), OIDC sign-in, roles per case in [one place](crates/custody-server/src/policy.rs), Postgres, an S3-compatible store whose chunks are checked before they are sent.
+- **Redaction.** [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) (MIT) looks for faces and [YOLOX-s](https://github.com/Megvii-BaseDetection/YOLOX) (Apache-2.0) for people; the head of every person found is hidden, face seen or not. A person corrects the areas, picks stretches of sound to silence or beep (every sample replaced), and the copy is a new item the log ties to the original.
+- **Untrusted files.** ffmpeg runs limited and, on Linux, jailed: Landlock and seccomp leave it its input, its output and the system libraries, with no sockets ([tests](crates/custody-video/tests/jail.rs)).
+- **Two instances** can share a database: one writes to the log at a time, and if it is killed, mid-write included, the other carries on with the same log ([tests](crates/custody-server/tests/instances.rs)).
 - **Keeping.** Retention by kind of case, legal hold, and deletion that removes the content and leaves a signed entry saying what is gone, when and why.
 
 <picture>
@@ -26,7 +26,7 @@ The people in the footage are computer-generated; no real person appears in this
 
 ## Try it
 
-The demo needs no service: a real exported bundle (a recording, and a copy with the heads hidden and an address beeped out), checked in your browser, with its history in plain words beside the hash tree that was signed. Alter anything and the branch it sits on turns red. One button rebuilds the whole log with its real private key: every line then adds up, and only the missing signature of the witness gives it away.
+The demo needs no service: a real exported bundle (a recording, and a copy with heads hidden and an address beeped out), checked in your browser. Alter anything and the branch of the hash tree it sits on turns red. One button rebuilds the whole log with its real private key: every line then adds up, and only the missing signature of the witness gives it away.
 
 ```sh
 python3 -m http.server -d demo          # then open http://localhost:8000
@@ -82,24 +82,24 @@ A face counts as left visible when less than 80 % of its annotated box would be 
 | all | 830 | 11.4 % | **5.7 %** |
 | share of the picture hidden that is no annotated face | | 6.1 % | **10.8 %** |
 
-The price is in the last line (a head turned away counts there too). The model size, the thresholds and the shape of a head were chosen on 500 **other** images, out of 2,308 combinations, as the fewest faces left within 5 % more of the picture: [all the operating points](bench/faces/results.md), [every face](bench/faces/faces.csv), [the script](bench/faces/measure.py) and [the workflow](.github/workflows/bench.yml) that ran it on a GitHub runner (images CC BY 2.0, annotations CC BY 4.0, neither stored here). One face in eighteen is still missed, and these are still photographs, not body-camera footage: **the output is a draft for a person to correct, not a redaction**.
+The price is the last line (a head turned away counts there). Model, thresholds and head shape were chosen on 500 **other** images among 2,308 combinations, allowing 5 % more of the picture: [all operating points](bench/faces/results.md), [every face](bench/faces/faces.csv), [script](bench/faces/measure.py) and [workflow](.github/workflows/bench.yml); images CC BY 2.0, annotations CC BY 4.0, neither stored here. These are still photographs, not body-camera footage, and one face in eighteen is still missed: **the output is a draft for a person to correct, not a redaction**.
 
-In the demo footage, where the renderer knows where everyone's eyes are, all four people are hidden in 120 of 120 frames; with faces alone the small one crossing behind, in profile, is hidden in 113 (`cargo test -p custody-video --test footage -- --nocapture`). It is slow: the two detectors took a median of 2 s per image on one core of that runner, more with each person, and a video is searched 10 times a second.
+In the demo footage, where the renderer knows where everyone's eyes are, all four people are hidden in 120 of 120 frames; with faces alone, the small one crossing behind in profile is hidden in 113 ([footage.rs](crates/custody-video/tests/footage.rs)). It is slow: about 2 s per picture on one core of a GitHub runner, more with each person, and a video is searched 10 times a second.
 
 ## What it cannot do
 
 - The detectors miss faces and mark things that are not there. A person has to watch and listen to the video before a copy leaves.
 - Name tags, number plates and screens are left as they are. Nothing recognises speech: a person picks the stretches. Only the first sound track is kept, and a copy with stretches taken out stores sound as FLAC, which some players lack.
 - A signed log shows what was recorded, not that the camera recorded the truth. Nothing here signs inside the camera.
-- A witness helps only if someone else runs it. It is shown the log every 10 seconds and at every export; lines no witness has seen yet can still be rewritten unnoticed. A witness that loses its state can be told anything again.
+- A witness helps only if someone else runs it. It is shown the log every 10 seconds and at each export; newer lines can still be rewritten unnoticed. A witness that loses its state can be told anything again.
 - Two instances share one Postgres and one key directory; there is no load balancer here. Keys are files.
 - No TLS of its own; put it behind a proxy that has it.
-- The ffmpeg jail is Linux only, and needs a kernel with Landlock (5.13 or later): without it video jobs fail rather than run unconfined. It refuses a list of system calls and allows the rest, and it does not stop a kernel bug. The server that reads ffmpeg's output is not confined.
+- The ffmpeg jail is Linux only (Landlock, kernel 5.13 or later; without it video jobs fail). It refuses a list of system calls and allows the rest, and it does not stop a kernel bug.
 - Not reviewed by anyone outside, and not a certified evidence system.
 
 ## Neighbours
 
-[Trillian](https://github.com/google/trillian) and [Sigstore's Rekor](https://docs.sigstore.dev/logging/overview/) are transparency logs of the same family, built to be run at scale and witnessed; custody applies a much smaller one to the handling of evidence. [Axon Evidence](https://www.axon.com/products/axon-evidence) and similar products are the commercial systems agencies use; custody does not replace one. It shows what checking a chain of custody without trusting the operator can look like.
+[Trillian](https://github.com/google/trillian) and [Rekor](https://docs.sigstore.dev/logging/overview/) are witnessed transparency logs built to run at scale; [Axon Evidence](https://www.axon.com/products/axon-evidence) and similar are the commercial systems agencies use. custody replaces neither: it shows what checking a chain of custody without trusting the operator can look like.
 
 ## Development
 
