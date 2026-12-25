@@ -11,14 +11,15 @@ The people in the footage are computer-generated; no real person appears in this
 ## What it does
 
 - **Log.** Files are hashed as a Merkle tree over 1 MiB chunks. Every action, reads included, is an entry in an append-only log as in [RFC 6962](https://www.rfc-editor.org/rfc/rfc6962) / [RFC 9162](https://www.rfc-editor.org/rfc/rfc9162); checkpoints are [C2SP signed notes](https://c2sp.org/tlog-checkpoint) (Ed25519).
+- **Witness.** A second service with its own key cosigns a checkpoint only if the log has grown from the last one it saw, as in [C2SP `tlog-witness`](https://c2sp.org/tlog-witness) with [`cosignature/v1`](https://c2sp.org/tlog-cosignature). Whoever holds the log key can sign a rewritten history; they cannot get this second signature for it.
 - **Offline verification.** `custody verify` checks an exported bundle with no server: signature, inclusion, history, export, files. A second verifier in JavaScript fails the same checks on the same altered bundles.
 - **Service.** Uploads follow [tus 1.0](https://tus.io/protocols/resumable-upload) and resume after a broken connection. Sign-in by OIDC access tokens, roles per case in [one place](crates/custody-server/src/policy.rs), Postgres, an S3-compatible store whose chunks are checked before they are sent.
-- **Faces.** Evidence is untrusted input, so ffmpeg runs limited. [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) (MIT) runs in pure Rust; a person corrects the areas before anything is rendered; the pixelated copy is a new item the log ties to the original.
+- **Faces.** Evidence is untrusted input, so ffmpeg runs limited and, on Linux, jailed: Landlock leaves it its input, its output and the system libraries, and seccomp refuses it sockets, tracing and mounting ([jail.rs](crates/custody-video/tests/jail.rs) shows that outside files and connections are refused). [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) (MIT) runs in pure Rust; a person corrects the areas before anything is rendered; the pixelated copy is a new item the log ties to the original.
 - **Keeping.** Retention by kind of case, legal hold, and deletion that removes the content and leaves a signed entry saying what is gone, when and why.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/architecture-dark.svg">
-  <img alt="Officers and investigators use the HTTP API with tokens from an identity provider. The API queues video jobs and records every action in the log writer, which commits to Postgres and saves its last checkpoint outside the database. Files are kept as chunks in an S3 store. An exported bundle is checked without the server by custody verify, for a court, an auditor or the defence." src="docs/diagrams/architecture.svg">
+  <img alt="Officers and investigators use the HTTP API with tokens from an identity provider. The API queues video jobs and records every action in the log writer, which commits to Postgres and saves its last checkpoint outside the database. Each new checkpoint also goes to a witness on another host, which cosigns it only if the log grew. Files are kept as chunks in an S3 store. An exported bundle is checked without the server by custody verify, for a court, an auditor or the defence." src="docs/diagrams/architecture.svg">
 </picture>
 
 ## Try it
@@ -40,7 +41,14 @@ scripts/smoke.sh                        # upload, export and verify from the com
 Paste the token into the page. The compose setup accepts tokens of a built-in test issuer; a deployment sets `CUSTODY_OIDC_ISSUER` and `CUSTODY_OIDC_JWKS`.
 
 ```sh
-cargo run -p custody-cli -- verify BUNDLE --key LOG_KEY [--seen CHECKPOINT]
+cargo run -p custody-cli -- verify BUNDLE --key LOG_KEY [--witness WITNESS_KEY] [--seen CHECKPOINT]
+```
+
+The witness belongs on another machine with another administrator. It prints its key when it starts:
+
+```sh
+cargo run -p custody-witness -- --log data/log.pub                    # listens on 127.0.0.1:8090
+custody-server serve --witness "http://127.0.0.1:8090 $(cat witness-data/witness.pub)"
 ```
 
 ## Tampering, tried
@@ -52,12 +60,12 @@ The attacker in these tests runs the system and can write to the database and th
 | Edit a log row | `verify` fails (`entry.inclusion`, `log.root`); the service refuses to restart |
 | Swap a file in the store, even with its chunk list | Not served; a bundle holding it fails `content.match` |
 | Cut the end of the log | Restart refused; with the saved checkpoint removed too, only a checkpoint held elsewhere shows it (`seen.consistent`) |
-| Show two people different logs | Found when they compare checkpoints, not before |
+| Show two people different logs | A witness cosigns one of them only; without one, found when they compare checkpoints |
 | Lift a hold or retention in the database, then delete | `history.hold`, `history.retention` |
 | Add an account to a case in the database | The file is served to it; the read is logged and `verify` reports `history.access` |
 | Replay an upload, or continue someone else's | Refused |
 | Ask for another case's file | Answered as if it did not exist, and recorded |
-| **Start a new log with the real key and record lies** | **Not detected** without a checkpoint that someone else kept |
+| Start a new log with the real key, or rewrite the old one and sign it again | The witness refuses it: `verify --witness` fails `checkpoint.witnessed` ([witness.rs](crates/custody-server/tests/witness.rs)). Without a witness or a checkpoint kept by someone else, **not detected** |
 
 ## How often a face is missed
 
@@ -79,9 +87,10 @@ On the demo footage, where the renderer knows where everyone's eyes are, the thr
 - The detector misses faces and marks things that are not faces. A person has to watch the video before a copy leaves.
 - Faces only: voices, name tags, number plates and screens are left as they are.
 - A signed log shows what was recorded, not that the camera recorded the truth. Nothing here signs inside the camera.
-- One log key, no outside witness, one service instance. The key is a file on the server.
+- One witness, and it helps only if someone else runs it. It is shown the log every 10 seconds, so lines newer than that can still be rewritten unseen. A witness that loses its state can be told anything again.
+- One service instance. Keys are files.
 - No TLS of its own; put it behind a proxy that has it.
-- ffmpeg is limited in time, memory and output and may only read known containers; it is not confined by namespaces or seccomp.
+- The ffmpeg jail is Linux only, and needs a kernel with Landlock (5.13 or later): without it video jobs fail rather than run unconfined. It refuses a list of system calls and allows the rest, and it does not stop a kernel bug. The server that reads ffmpeg's output is not confined.
 - Not reviewed by anyone outside, and not a certified evidence system.
 
 ## Neighbours
@@ -94,16 +103,18 @@ On the demo footage, where the renderer knows where everyone's eyes are, the thr
 cargo test                              # service tests are listed as ignored without Postgres
 CUSTODY_TEST_DATABASE_URL=postgres://user@127.0.0.1/postgres cargo test -- --include-ignored   # needs ffmpeg
 node demo/test.mjs target/debug/custody # the two verifiers agree
+(cd e2e && npm ci && E2E_DATABASE_URL=postgres://user@127.0.0.1/empty_database node web.mjs ../target/debug/custody-server)
 cargo +nightly fuzz run verify          # needs cargo-fuzz
-scripts/make-sample.sh                  # rebuild the demo bundle against a running service
+scripts/make-sample.sh                  # rebuild the demo bundles; see .github/workflows/sample.yml
 ```
 
 | Path | Holds |
 |---|---|
 | `crates/custody-core` | hashing, Merkle tree, checkpoints, bundle verification; no I/O |
 | `crates/custody-cli` | `custody verify` |
-| `crates/custody-video` | limited ffmpeg, face detection, tracks, pixelation |
+| `crates/custody-video` | ffmpeg and its jail, face detection, tracks, pixelation |
 | `crates/custody-server` | HTTP service |
+| `crates/custody-witness` | the outside witness that cosigns checkpoints |
 | `web`, `demo` | web application and static demo, no build step |
 
 ## Licence
