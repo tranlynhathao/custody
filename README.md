@@ -23,7 +23,7 @@ The people in the footage are computer-generated; no real person appears in this
 
 ## Try it
 
-The demo needs no service: a real exported bundle in your browser, with buttons that alter it.
+The demo needs no service: a real exported bundle, checked in your browser, with its history in plain words beside the hash tree that was signed. Alter anything and the branch it sits on turns red.
 
 ```sh
 python3 -m http.server -d demo          # then open http://localhost:8000
@@ -71,6 +71,8 @@ On a fixed sample of 500 images with 830 faces from [Open Images](https://storag
 | all | 830 | **11.3 %** |
 
 About one face in nine is missed, and nearly half of the small ones, so **the output is a draft for a person to correct, not a redaction**. These are still photographs, not body-camera footage; in video, tracking covers some frames the detector misses and none of the faces it never finds. [Other settings](bench/faces/results.md), [every face](bench/faces/faces.csv), and the command that repeats it: `python3 bench/faces/measure.py --data DIR` (Apple M1; images CC BY 2.0, annotations CC BY 4.0, neither stored here).
+
+On the demo footage, where the renderer knows where everyone's eyes are, the three people near the camera are found in all 16 sampled frames and the small one crossing behind, in profile, in 3 of 16 (`cargo test -p custody-video --test footage -- --nocapture`).
 
 ## What it cannot do
 

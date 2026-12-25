@@ -3,30 +3,53 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>custody — change one byte, see what breaks</title>
+<meta name="description" content="A chain of custody for video evidence. Change anything and see what breaks, checked in your browser.">
+<title>custody — try to change the evidence</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M2 8h12M8 8V3M3 13V8m10 5V8' stroke='%23127a5f' stroke-width='1.6' fill='none'/%3E%3Ccircle cx='8' cy='3' r='2.4' fill='%23127a5f'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="demo.css">
 <script type="module" src="demo.js"></script>
 </head>
 <body>
-<header><strong>custody</strong><span>change the evidence, see which check breaks</span></header>
+<div class="tape" aria-hidden="true"></div>
+<header>
+  <span class="mark">custody</span>
+  <span>a chain of custody for video evidence</span>
+  <a href="https://github.com/tranlynhathao/custody">source</a>
+</header>
 <main>
-  <p>This is a real exported bundle: a video, its copy with faces hidden, and every action on them, signed by the log. It is checked in your browser by a second implementation of <code>custody verify</code>. Nothing is sent anywhere.</p>
-  <p class="muted">The copy was rendered from the face detector's areas with no corrections, on purpose: it pixelates some things that are not faces, such as a knee and part of the monument, and only partly covers a head seen from the side. That is why the application has a person review the areas first. Footage: <a href="footage/SOURCE.md">CC0, Nicolas Vigier</a>.</p>
-  <section class="card">
-    <h2>1. Tamper</h2>
-    <div id="attacks" class="attacks"></div>
-    <p id="done" class="muted" aria-live="polite"></p>
-  </section>
-  <section class="card">
-    <h2>2. Verdict</h2>
-    <p id="verdict" class="verdict" role="status">Checking…</p>
-    <ul id="findings"></ul>
-  </section>
-  <section class="card">
-    <h2>3. The bundle</h2>
-    <div id="videos" class="videos"></div>
-    <p class="muted">Edit any line and leave the field: the check runs again.</p>
-    <ol id="entries" start="0"></ol>
+  <div class="side">
+    <div class="intro">
+      <h1>Try to change the evidence without it showing.</h1>
+      <p>A recording, who touched it, and a copy with the faces hidden, exported for a court. Your browser checks all of it. Nothing is sent anywhere.</p>
+    </div>
+    <div id="exhibits" class="exhibits"></div>
+    <div class="verdict" id="verdict" role="status" aria-live="polite">
+      <strong id="word">Checking…</strong>
+      <span id="why"></span>
+    </div>
+    <fieldset class="cheats">
+      <legend>Try to cheat</legend>
+      <div id="attacks"></div>
+    </fieldset>
+  </div>
+  <section class="chain" aria-labelledby="chain-title">
+    <div class="chain-head">
+      <h2 id="chain-title">The chain</h2>
+      <p id="chain-note"></p>
+    </div>
+    <div class="seal" id="seal">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path class="yes" d="M7 12.5l3.2 3.2L17 9"/><path class="no" d="M8 8l8 8m0-8l-8 8"/></svg>
+      <div><b id="seal-title">Signed root</b><code id="root"></code></div>
+    </div>
+    <div class="tree-and-rows">
+      <svg id="tree" aria-hidden="true"></svg>
+      <ol id="rows"></ol>
+    </div>
+    <details class="checks">
+      <summary>Every check, as <code>custody verify</code> reports it</summary>
+      <ul id="findings"></ul>
+    </details>
+    <p class="fine">The people in the video are computer-generated (<a href="footage/SOURCE.md">source</a>). The copy was made from the face detector's areas with no corrections, so it shows the detector's mistakes too; in the application a person reviews the areas first.</p>
   </section>
 </main>
 </body>

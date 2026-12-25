@@ -21,7 +21,7 @@ const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
 // ---- RFC 6962 / RFC 9162 ----
 
 export const leafHash = (data) => sha256(Uint8Array.of(0), data);
-const nodeHash = (l, r) => sha256(Uint8Array.of(1), l, r);
+export const nodeHash = (l, r) => sha256(Uint8Array.of(1), l, r);
 const half = (n) => Math.floor(n / 2);
 
 export async function root(leaves) {
@@ -80,35 +80,50 @@ export async function verifyConsistency(oldSize, newSize, proof, oldRoot, newRoo
 
 // ---- C2SP signed note and checkpoint ----
 
-async function keyId(name, publicKey) {
-  return (await sha256(text.encode(name), Uint8Array.of(10, 1), publicKey)).slice(0, 4);
+// Signature types of a note: the log's own Ed25519, and a witness's timestamped cosignature/v1.
+const LOG = 1, WITNESS = 4;
+
+async function keyId(name, kind, publicKey) {
+  return (await sha256(text.encode(name), Uint8Array.of(10, kind), publicKey)).slice(0, 4);
 }
 
-export async function parseKey(encoded) {
+export async function parseKey(encoded, kind = LOG) {
   const [name, id, ...rest] = encoded.trim().split("+");
   const data = b64(rest.join("+"));
-  if (!name || /\s/.test(name) || data.length !== 33 || data[0] !== 1) throw new Error("malformed verifier key");
+  if (!name || /\s/.test(name) || data.length !== 33 || data[0] !== kind) throw new Error("malformed verifier key");
   const raw = data.slice(1);
-  if (id !== hex(await keyId(name, raw))) throw new Error("malformed verifier key");
+  if (id !== hex(await keyId(name, kind, raw))) throw new Error("malformed verifier key");
   return { name, raw, key: await crypto.subtle.importKey("raw", raw, "Ed25519", false, ["verify"]) };
 }
 
-export async function openCheckpoint(note, verifier) {
+/** The signed text, and the bytes after the key id on the first line that names this key. */
+async function signatureOf(note, verifier, kind) {
   const split = note.lastIndexOf("\n\n");
   if (split < 0 || !note.endsWith("\n")) throw new Error("malformed signed note");
   const signed = note.slice(0, split + 1);
-  const id = await keyId(verifier.name, verifier.raw);
-  let ok = false;
+  const id = await keyId(verifier.name, kind, verifier.raw);
   for (const line of note.slice(split + 2).split("\n").slice(0, -1)) {
     const m = /^\u2014 (\S+) (\S+)$/.exec(line);
     if (!m) throw new Error("malformed signed note");
     const data = b64(m[2]);
-    if (m[1] !== verifier.name || !same(data.slice(0, 4), id)) continue;
-    ok = await crypto.subtle.verify("Ed25519", verifier.key, data.slice(4), text.encode(signed));
-    if (!ok) throw new Error("signature does not verify");
-    break;
+    if (m[1] === verifier.name && same(data.slice(0, 4), id)) return { signed, data: data.slice(4) };
   }
-  if (!ok) throw new Error("no signature from the expected key");
+  throw new Error("no signature from the expected key");
+}
+
+/** The time, in seconds since 1970, at which the witness says it cosigned the note. */
+export async function openCosignature(note, witness) {
+  const { signed, data } = await signatureOf(note, witness, WITNESS);
+  if (data.length !== 72) throw new Error("signature does not verify");
+  const time = new DataView(data.buffer, data.byteOffset).getBigUint64(0);
+  const message = text.encode(`cosignature/v1\ntime ${time}\n${signed}`);
+  if (!(await crypto.subtle.verify("Ed25519", witness.key, data.slice(8), message))) throw new Error("signature does not verify");
+  return Number(time);
+}
+
+export async function openCheckpoint(note, verifier) {
+  const { signed, data } = await signatureOf(note, verifier, LOG);
+  if (!(await crypto.subtle.verify("Ed25519", verifier.key, data, text.encode(signed)))) throw new Error("signature does not verify");
   const [origin, size, rootText] = signed.split("\n");
   if (origin !== verifier.name || !/^(0|[1-9]\d*)$/.test(size)) throw new Error("malformed checkpoint");
   const tree = b64(rootText);
@@ -182,7 +197,7 @@ export async function contentRoot(data, chunkSize) {
 const fileRecord = (history) => history?.find(({ e }) => e.event.file)?.e.event.file;
 
 /** `files` is a Map from item id to the bytes found under content/. */
-export async function verify(bundle, files, { pinnedKey, seen } = {}) {
+export async function verify(bundle, files, { pinnedKey, seen, witnesses = [] } = {}) {
   const findings = [];
   const add = (status, check, detail) => findings.push({ status, check, detail });
   const check = (ok, name, pass, fail) => add(ok ? "pass" : "fail", name, ok ? pass : fail);
@@ -202,6 +217,21 @@ export async function verify(bundle, files, { pinnedKey, seen } = {}) {
     return done();
   }
   add("pass", "checkpoint.signature", `signed by ${key.name}, ${now.size} entries`);
+  for (const encoded of witnesses) {
+    let witness;
+    try {
+      witness = await parseKey(encoded, WITNESS);
+    } catch (e) {
+      add("fail", "checkpoint.witnessed", `the witness key: ${e.message}`);
+      continue;
+    }
+    try {
+      const time = await openCosignature(bundle.checkpoint, witness);
+      add("pass", "checkpoint.witnessed", `cosigned by ${witness.name} at Unix time ${time}`);
+    } catch {
+      add("fail", "checkpoint.witnessed", `no valid cosignature from ${witness.name}: the witness has not seen this log`);
+    }
+  }
   const isLog = bundle.scope.kind === "log";
 
   const histories = new Map();
