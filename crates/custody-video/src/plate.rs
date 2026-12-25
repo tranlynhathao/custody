@@ -2,7 +2,7 @@
 //! was trained on Chinese plates; how often it misses others is measured in `bench/things`.
 
 use crate::detect::Image;
-use crate::net::Net;
+use crate::net::{shape, Net};
 use crate::Rect;
 use anyhow::{ensure, Result};
 use tract_onnx::prelude::*;
@@ -47,9 +47,8 @@ impl PlateDetector {
         );
         let crop = image.crop(part);
         let scale = (side as f32 / crop.width.max(crop.height) as f32).min(4.0);
-        // The boxes the network knows are laid out in multiples of 64.
-        let fit = |v: usize| ((v as f32 * scale) as usize).div_ceil(64).max(1) * 64;
-        let (wide, tall) = (fit(crop.width), fit(crop.height));
+        let scaled = |v: usize| (v as f32 * scale) as usize;
+        let (wide, tall) = shape(scaled(crop.width), scaled(crop.height), side);
         let input = crop.scaled(scale, wide, tall, 0.0, |v, _| v);
         let tensor = Tensor::from_shape(&[1, 3, tall, wide], &input)?;
         let outputs = self.net.plan(wide, tall)?.run(tvec!(tensor.into()))?;

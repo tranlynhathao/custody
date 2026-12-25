@@ -48,7 +48,22 @@ impl Net {
     }
 }
 
-/// The input length that holds this many pixels of picture: the networks halve five times.
+/// The input that holds a picture of this width and height, its longer side already `side` or
+/// less. Parts of a picture have every shape and a plan takes memory, so there are only three:
+/// wide, tall and square. The networks halve up to six times, hence the multiples of 64.
+pub(crate) fn shape(width: usize, height: usize, side: usize) -> (usize, usize) {
+    let long = side.next_multiple_of(64);
+    let short = (side / 2).next_multiple_of(64);
+    if height <= short {
+        (long, short)
+    } else if width <= short {
+        (short, long)
+    } else {
+        (long, long)
+    }
+}
+
+/// The input length that holds this many pixels of picture, for the variants being compared.
 pub(crate) fn whole(pixels: usize) -> usize {
     pixels.div_ceil(32).max(1) * 32
 }

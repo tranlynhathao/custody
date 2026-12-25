@@ -3,7 +3,7 @@
 //! on a vehicle, whatever country it is from.
 
 use crate::detect::Image;
-use crate::net::{whole, Net};
+use crate::net::{shape, Net};
 use crate::Rect;
 use anyhow::{ensure, Result};
 use tract_onnx::prelude::*;
@@ -46,8 +46,8 @@ impl TextDetector {
         );
         let crop = image.crop(part);
         let scale = (side as f32 / crop.width.max(crop.height) as f32).min(4.0);
-        let fit = |v: usize| whole((v as f32 * scale) as usize);
-        let (wide, tall) = (fit(crop.width), fit(crop.height));
+        let scaled = |v: usize| (v as f32 * scale) as usize;
+        let (wide, tall) = shape(scaled(crop.width), scaled(crop.height), side);
         let input = crop.scaled(scale, wide, tall, 0.0, |v, c| (v - MEAN[c]) / SPREAD[c]);
         let tensor = Tensor::from_shape(&[1, 3, tall, wide], &input)?;
         let outputs = self.net.plan(wide, tall)?.run(tvec!(tensor.into()))?;
