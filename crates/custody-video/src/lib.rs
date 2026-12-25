@@ -2,6 +2,7 @@
 
 pub mod detect;
 pub mod ffmpeg;
+pub mod jail;
 pub mod redact;
 pub mod track;
 

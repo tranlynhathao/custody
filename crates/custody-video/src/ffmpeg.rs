@@ -1,7 +1,8 @@
 //! Evidence files are untrusted input. ffmpeg runs as a separate process that may read one
 //! local file of a known container and codec, inside limits on processor time, memory,
-//! output size and wall time.
+//! output size and wall time, and on Linux inside the jail of [`crate::jail`].
 
+use crate::jail::{self, Access};
 use anyhow::{bail, ensure, Context, Result};
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
@@ -95,6 +96,23 @@ fn ffmpeg(limits: Limits) -> Command {
         "2",
     ]);
     c
+}
+
+/// Lets the process read `source`, create files beside `target`, and nothing else of ours.
+fn confine(command: &mut Command, source: &[&Path], target: Option<&Path>) -> Result<()> {
+    let folder = match target {
+        Some(t) => Some(t.parent().context("the target has no folder")?),
+        None => None,
+    };
+    let write: Vec<&Path> = folder.into_iter().collect();
+    jail::confine(
+        command,
+        Access {
+            read: source,
+            write: &write,
+        },
+    )?;
+    Ok(())
 }
 
 /// Kills the process if it is still running when the time is up.
@@ -199,6 +217,7 @@ pub fn probe(path: &Path) -> Result<Info> {
         "v:0",
     ]);
     input(&mut c, path);
+    confine(&mut c, &[path], None)?;
     c.stdout(Stdio::piped());
     let mut process = Process::start(c, limits)?;
     let mut out = Vec::new();
@@ -282,6 +301,7 @@ pub fn preview(source: &Path, target: &Path, limits: Limits) -> Result<()> {
         "-y",
     ])
     .arg(target);
+    confine(&mut c, &[source], Some(target))?;
     run(c, limits)
 }
 
@@ -302,6 +322,7 @@ pub fn thumbnail(source: &Path, target: &Path, limits: Limits) -> Result<()> {
         "-y",
     ])
     .arg(target);
+    confine(&mut c, &[source], Some(target))?;
     run(c, limits)
 }
 
@@ -324,6 +345,7 @@ impl Frames {
         ]);
         c.args(["-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"])
             .stdout(Stdio::piped());
+        confine(&mut c, &[source], None)?;
         let mut process = Process::start(c, limits)?;
         let out = process.child.stdout.take().context("stdout")?;
         Ok(Self {
@@ -396,6 +418,7 @@ impl Encoder {
         c.args(["-c:a", "aac", "-movflags", "+faststart", "-f", "mp4", "-y"])
             .arg(target);
         c.stdin(Stdio::piped());
+        confine(&mut c, &[audio_from], Some(target))?;
         let mut process = Process::start(c, limits)?;
         let into = process.child.stdin.take().context("stdin")?;
         Ok(Self { process, into })
