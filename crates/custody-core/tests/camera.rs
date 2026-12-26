@@ -64,6 +64,7 @@ fn export(links: &[String], file: &[u8], closed: bool) -> Bundle {
                 head: sha256_hex(links.last().unwrap().as_bytes()),
                 seconds: links.len() as u32 - u32::from(closed),
                 closed,
+                tpm: None,
             }),
         },
         Event::Exported {

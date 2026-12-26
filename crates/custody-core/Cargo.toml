@@ -10,10 +10,14 @@ rust-version.workspace = true
 base64.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+# Public keys only: checking a certificate and, in the service, sealing a secret to a TPM.
+rsa = { version = "0.9", default-features = false, features = ["std", "sha2"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+p256 = { version = "0.13", features = ["ecdsa"] }
 proptest = "1"

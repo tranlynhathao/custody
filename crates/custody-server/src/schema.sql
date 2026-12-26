@@ -44,6 +44,24 @@ CREATE TABLE IF NOT EXISTS recordings (
     head TEXT NOT NULL DEFAULT ''
 );
 
+-- Cameras whose key is in a TPM: what showed it, and the newest readings of their clocks.
+CREATE TABLE IF NOT EXISTS cameras (
+    key TEXT PRIMARY KEY,
+    evidence TEXT NOT NULL,
+    time_ms BIGINT NOT NULL,
+    clock BIGINT NOT NULL,
+    resets BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS camera_challenges (
+    id TEXT PRIMARY KEY,
+    actor TEXT NOT NULL,
+    name TEXT NOT NULL,
+    ek_certificate TEXT NOT NULL,
+    attestation_key TEXT NOT NULL,
+    secret_sha256 TEXT NOT NULL
+);
+ALTER TABLE recordings ADD COLUMN IF NOT EXISTS evidence TEXT;
+
 CREATE TABLE IF NOT EXISTS links (
     upload_id TEXT NOT NULL,
     seq BIGINT NOT NULL,

@@ -13,9 +13,9 @@ use axum::http::HeaderMap;
 use axum::Json;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use custody_core::bundle::valid_id;
-use custody_core::camera::{sha256_hex, Chain};
+use custody_core::camera::{sha256_hex, CameraKey, Chain, Reading};
+use custody_core::entry::TpmEvidence;
 use custody_core::merkle::leaf_hash;
-use custody_core::note::VerifierKey;
 use serde::Serialize;
 use std::sync::Arc;
 
@@ -130,6 +130,32 @@ pub async fn second(
     taken.map(Json)
 }
 
+/// For a camera whose key is in a TPM: what showed it, with the newest readings of its clocks,
+/// as the recording's entry will carry it.
+async fn evidence(app: &App, camera: &str) -> Result<Option<String>> {
+    let db = app.db.get().await?;
+    let Some(row) = db
+        .query_opt(
+            "SELECT evidence, time_ms, clock, resets FROM cameras WHERE key = $1",
+            &[&camera],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let broken = || Error::Integrity("camera evidence".into());
+    let mut evidence: TpmEvidence =
+        serde_json::from_str(row.get::<_, &str>(0)).map_err(|_| broken())?;
+    evidence.before = Reading {
+        time_ms: row.get::<_, i64>(1) as u64,
+        clock: row.get::<_, i64>(2) as u64,
+        resets: row.get::<_, i64>(3) as u32,
+    };
+    Ok(Some(
+        serde_json::to_string(&evidence).map_err(|_| broken())?,
+    ))
+}
+
 /// Opens a recording, after checking that its first link is signed by a camera that is known.
 async fn begin(
     app: &App,
@@ -140,10 +166,11 @@ async fn begin(
     headers: &HeaderMap,
     note: &str,
 ) -> Result<String> {
-    if !app.cameras.iter().any(|k| k == camera) {
+    let evidence = evidence(app, camera).await?;
+    if evidence.is_none() && !app.cameras.iter().any(|k| k == camera) {
         return Err(Error::BadRequest("this camera is not known to the service"));
     }
-    let key = VerifierKey::parse(camera).map_err(|_| Error::BadRequest("bad camera key"))?;
+    let key = CameraKey::parse(camera).ok_or(Error::BadRequest("bad camera key"))?;
     let mut chain = Chain::default();
     let link = chain
         .push(note, &key)
@@ -164,8 +191,8 @@ async fn begin(
     )
     .await?;
     tx.execute(
-        "INSERT INTO recordings (upload_id, recording, camera) VALUES ($1, $2, $3)",
-        &[&id, &recording, &camera],
+        "INSERT INTO recordings (upload_id, recording, camera, evidence) VALUES ($1, $2, $3, $4)",
+        &[&id, &recording, &camera, &evidence],
     )
     .await?;
     tx.commit().await?;
@@ -201,7 +228,7 @@ async fn take(
     if seq > r.chain.links || r.done {
         return Err(Error::Conflict("not the second that is expected next"));
     }
-    let key = VerifierKey::parse(&r.camera).map_err(|_| Error::Integrity("camera key".into()))?;
+    let key = CameraKey::parse(&r.camera).ok_or_else(|| Error::Integrity("camera key".into()))?;
     let link = r.chain.push(note, &key).map_err(|_| {
         Error::BadRequest("the link does not follow what was received, or is not the camera's")
     })?;
@@ -268,6 +295,21 @@ async fn take(
         &[&r.upload, &i64::from(seq), &note],
     )
     .await?;
+    if let Some(reading) = r.chain.newest() {
+        // The newest the camera's TPM has said, to hold its next recording against. A camera
+        // clock set back does not move the mark back, and one set ahead not past this moment.
+        tx.execute(
+            "UPDATE cameras SET time_ms = LEAST($2, (extract(epoch FROM now()) * 1000)::bigint), clock = $3, resets = $4 \
+             WHERE key = $1 AND clock < $3 AND time_ms <= $2",
+            &[
+                &r.camera,
+                &(reading.time_ms as i64),
+                &(reading.clock as i64),
+                &i64::from(reading.resets),
+            ],
+        )
+        .await?;
+    }
     tx.commit().await?;
     drop(db);
     if r.chain.closed {

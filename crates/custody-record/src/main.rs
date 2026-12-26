@@ -2,12 +2,13 @@
 //! piece is signed as it appears, chained to the one before, kept on disk and sent on. Pull the
 //! plug or the network at any moment: what was signed stays provable and can be sent later.
 //!
-//! The key is a file. A real camera would keep it in a chip that signs and never gives it out.
+//! The key is in a TPM (`enrol`), where it signs and cannot be read out, or a file (`keygen`),
+//! which anyone who takes the camera can copy.
 
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use clap::{Parser, Subcommand};
-use custody_core::camera::{sha256_hex, Chain, Link};
+use custody_core::camera::{sha256_hex, CameraKey, Chain, Link};
 use custody_core::note::NoteSigner;
 use reqwest::blocking::Client;
 use std::fs;
@@ -17,6 +18,29 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+mod tpm;
+
+enum Signer {
+    File(NoteSigner),
+    Tpm(tpm::Tpm, CameraKey),
+}
+
+impl Signer {
+    fn key(&self) -> CameraKey {
+        match self {
+            Signer::File(signer) => CameraKey::File(signer.verifier()),
+            Signer::Tpm(_, key) => key.clone(),
+        }
+    }
+
+    fn sign(&self, link: &Link) -> Result<String> {
+        match self {
+            Signer::File(signer) => Ok(link.sign(signer)),
+            Signer::Tpm(tpm, key) => tpm.sign(key, link),
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(version, about = "Record footage that is signed second by second")]
@@ -40,7 +64,21 @@ struct Service {
 
 #[derive(Subcommand)]
 enum Do {
-    /// Make a key for a camera and print the public half, which the service is given.
+    /// Have the service let in a camera whose key is in its TPM. The token must be a
+    /// supervisor's.
+    Enrol {
+        #[command(flatten)]
+        service: Service,
+        /// How tpm2-tools reaches the TPM.
+        #[arg(long, default_value = "device:/dev/tpmrm0")]
+        tpm: String,
+        #[arg(long)]
+        name: String,
+        /// Where to note which TPM and key this camera signs with. Holds no secret.
+        #[arg(long)]
+        key: PathBuf,
+    },
+    /// Make a key kept as a file and print the public half, which the service is given.
     Keygen {
         #[arg(long)]
         name: String,
@@ -82,6 +120,12 @@ enum Do {
 fn main() -> Result<()> {
     match Cli::parse().command {
         Do::Keygen { name, key } => keygen(&name, &key),
+        Do::Enrol {
+            service,
+            tpm,
+            name,
+            key,
+        } => enrol(&service, &tpm, &name, &key),
         Do::Record {
             service,
             key,
@@ -128,14 +172,78 @@ fn keygen(name: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn signer(path: &Path) -> Result<NoteSigner> {
+#[derive(serde::Deserialize)]
+struct Challenge {
+    id: String,
+    credential: String,
+}
+
+#[derive(serde::Deserialize)]
+struct Enrolled {
+    camera: String,
+}
+
+fn answered<T: serde::de::DeserializeOwned>(response: reqwest::blocking::Response) -> Result<T> {
+    let status = response.status();
+    if !status.is_success() {
+        bail!("the service refused: {status} {}", response.text()?);
+    }
+    Ok(response.json()?)
+}
+
+fn enrol(service: &Service, tcti: &str, name: &str, key: &Path) -> Result<()> {
+    let tpm = tpm::Tpm::open(tcti)?;
+    let certificate = tpm.endorsement()?;
+    let attestation = tpm.attestation()?;
+    let camera = tpm.camera()?;
+    let server = service.server.trim_end_matches('/');
+    let client = Client::builder().timeout(Duration::from_secs(30)).build()?;
+    let challenge: Challenge = answered(
+        client
+            .post(format!("{server}/api/cameras/challenge"))
+            .bearer_auth(&service.token)
+            .json(&serde_json::json!({
+                "name": name,
+                "ek_certificate": B64.encode(certificate),
+                "attestation_key": B64.encode(attestation),
+            }))
+            .send()?,
+    )?;
+    let secret = tpm.activate(&B64.decode(&challenge.credential)?)?;
+    let (certify, signature) = tpm.certify()?;
+    let (time, time_signature) = tpm.time(challenge.id.as_bytes())?;
+    let enrolled: Enrolled = answered(
+        client
+            .post(format!("{server}/api/cameras"))
+            .bearer_auth(&service.token)
+            .json(&serde_json::json!({
+                "id": challenge.id,
+                "secret": B64.encode(secret),
+                "camera_key": B64.encode(camera),
+                "certify": B64.encode(certify),
+                "signature": B64.encode(signature),
+                "time": B64.encode(time),
+                "time_signature": B64.encode(time_signature),
+            }))
+            .send()?,
+    )?;
+    tpm::write_key_file(key, tcti, &enrolled.camera)?;
+    println!("{}", enrolled.camera);
+    Ok(())
+}
+
+fn signer(path: &Path) -> Result<Signer> {
     let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    if text.starts_with("tpm2\n") {
+        let (tpm, key) = tpm::from_key_file(&text)?;
+        return Ok(Signer::Tpm(tpm, key));
+    }
     let (name, seed) = text.trim().split_once('\n').context("not a camera key")?;
     let seed = hex::decode(seed)?
         .try_into()
         .ok()
         .context("not a camera key")?;
-    Ok(NoteSigner::new(name, seed)?)
+    Ok(Signer::File(NoteSigner::new(name, seed)?))
 }
 
 /// Written whole or not at all, and on the disk before anything else happens.
@@ -154,15 +262,9 @@ fn piece(dir: &Path, seq: u32, kind: &str) -> PathBuf {
 }
 
 /// Signs the next second and puts its footage and link in the spool.
-fn sign(
-    dir: &Path,
-    camera: &NoteSigner,
-    chain: &mut Chain,
-    id: &str,
-    footage: &[u8],
-) -> Result<()> {
+fn sign(dir: &Path, camera: &Signer, chain: &mut Chain, id: &str, footage: &[u8]) -> Result<()> {
     let seq = chain.links;
-    let note = Link {
+    let link = Link {
         recording: id.to_string(),
         seq,
         time_ms: SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64,
@@ -170,10 +272,10 @@ fn sign(
         sha256: sha256_hex(footage),
         prev: (seq > 0).then(|| chain.head.clone()),
         last: footage.is_empty(),
-    }
-    .sign(camera);
+    };
+    let note = camera.sign(&link)?;
     chain
-        .push(&note, &camera.verifier())
+        .push(&note, &camera.key())
         .map_err(|why| anyhow::anyhow!("link {seq} {why}"))?;
     // The footage first: a link must never be on disk without what it signed.
     keep(&piece(dir, seq, "ts"), footage)?;
@@ -233,7 +335,7 @@ fn record(
     let id = hex::encode(rand::random::<[u8; 16]>());
     let dir = spool.join(&id);
     fs::create_dir_all(&dir)?;
-    keep(&dir.join("camera"), camera.verifier().encode().as_bytes())?;
+    keep(&dir.join("camera"), camera.key().encode().as_bytes())?;
     keep(&dir.join("name"), name.as_bytes())?;
     keep(&dir.join("case"), case.as_bytes())?;
     println!("recording {id}");

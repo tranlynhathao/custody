@@ -78,6 +78,10 @@ struct Serve {
     /// with it). Repeat for several.
     #[arg(long = "camera", env = "CUSTODY_CAMERA")]
     cameras: Vec<String>,
+    /// The certificate of a TPM maker (PEM or DER): cameras whose TPM it certified can be
+    /// enrolled. Repeat for several.
+    #[arg(long = "tpm-ca", env = "CUSTODY_TPM_CA")]
+    tpm_makers: Vec<PathBuf>,
     /// How many witnesses must have signed what is exported; all of them unless given.
     #[arg(long, env = "CUSTODY_WITNESS_QUORUM")]
     witness_quorum: Option<usize>,
@@ -160,10 +164,19 @@ async fn serve(args: Serve) -> Result<()> {
                 true => std::fs::read_to_string(key.trim())?,
                 false => key.clone(),
             };
+            // A camera with a TPM is enrolled, not named here: the service must see its chip.
             let key = VerifierKey::parse(&key).context("a camera is a verifier key")?;
             Ok(key.encode())
         })
         .collect::<Result<Vec<_>>>()?;
+    let mut tpm_makers = Vec::new();
+    for path in &args.tpm_makers {
+        let file = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        tpm_makers.extend(
+            custody_core::tpm::certificates(&file)
+                .with_context(|| format!("{} is not a certificate", path.display()))?,
+        );
+    }
     tracing::info!("log key: {}", signer.verifier().encode());
     std::fs::write(args.data.join("log.pub"), signer.verifier().encode())?;
     let app = App::new(Config {
@@ -178,6 +191,7 @@ async fn serve(args: Serve) -> Result<()> {
         witnesses,
         witness_quorum: args.witness_quorum,
         cameras,
+        tpm_makers,
     })
     .await?;
     tokio::spawn(app.clone().keep_house(std::time::Duration::from_secs(10)));

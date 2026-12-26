@@ -45,6 +45,8 @@ struct World {
     port: u16,
     camera_key: PathBuf,
     camera: String,
+    /// The TPM maker the service trusts.
+    tpm_maker: Option<PathBuf>,
 }
 
 impl World {
@@ -74,6 +76,7 @@ impl World {
             port,
             camera_key,
             camera,
+            tpm_maker: None,
         };
         let server = world.serve().await;
         let sam = world.token("sam", Some("supervisor"));
@@ -99,7 +102,11 @@ impl World {
     }
 
     async fn serve(&self) -> Running {
-        let process = Command::new(SERVER)
+        let mut serve = Command::new(SERVER);
+        if let Some(maker) = &self.tpm_maker {
+            serve.arg("--tpm-ca").arg(maker);
+        }
+        let process = serve
             .args(["serve", "--listen", &format!("127.0.0.1:{}", self.port)])
             .args(["--database-url", &self.database_url, "--store"])
             .arg(self.data.join("store"))
@@ -344,4 +351,258 @@ async fn the_service_takes_only_what_follows_and_is_signed_by_a_known_camera() {
     let report = world.check(&bundle, &files);
     assert!(report.ok(), "{:?}", report.findings);
     assert_eq!(files.values().next().unwrap(), b"firstsecond");
+}
+
+/// A software TPM with an endorsement certificate of its own certificate authority.
+struct Swtpm {
+    dir: PathBuf,
+    tcti: String,
+}
+
+impl Swtpm {
+    fn start(dir: PathBuf) -> Self {
+        let port = loop {
+            let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = first.local_addr().unwrap().port();
+            if port < u16::MAX && std::net::TcpListener::bind(("127.0.0.1", port + 1)).is_ok() {
+                break port;
+            }
+        };
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/swtpm.sh");
+        let out = Command::new("bash")
+            .arg(script)
+            .arg(&dir)
+            .arg(port.to_string())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let tcti = String::from_utf8(out.stdout).unwrap().trim().to_string();
+        Swtpm { dir, tcti }
+    }
+
+    fn maker(&self) -> PathBuf {
+        self.dir.join("ca.pem")
+    }
+}
+
+impl Drop for Swtpm {
+    fn drop(&mut self) {
+        if let Ok(pid) = std::fs::read_to_string(self.dir.join("pid")) {
+            let _ = Command::new("kill").arg(pid.trim()).status();
+        }
+    }
+}
+
+fn enrol(world: &World, tpm: &Swtpm, key: &Path) -> std::process::Output {
+    recorder()
+        .args([
+            "enrol",
+            "--name",
+            "camera.example/unit9",
+            "--tpm",
+            &tpm.tcti,
+        ])
+        .args(["--server", &world.url("")])
+        .args(["--token", &world.token("sam", Some("supervisor")), "--key"])
+        .arg(key)
+        .output()
+        .unwrap()
+}
+
+/// What `custody verify` says with the TPM maker's certificate at hand.
+fn check_chip(
+    world: &World,
+    bundle: &Bundle,
+    files: &BTreeMap<String, Vec<u8>>,
+    maker: &Path,
+) -> Report {
+    let log = std::fs::read_to_string(world.data.join("log.pub")).unwrap();
+    let makers = custody_core::tpm::certificates(&std::fs::read(maker).unwrap()).unwrap();
+    let mut contents = BTreeMap::new();
+    let mut pieces = BTreeMap::new();
+    let sizes = custody_core::bundle::piece_sizes(bundle);
+    for (item, file) in files {
+        let digest = custody_core::content::digest(file, custody_core::content::CHUNK_SIZE);
+        contents.insert(item.clone(), digest.unwrap());
+        if let Some(sizes) = sizes.get(item) {
+            let mut hashed = custody_core::camera::Pieces::new(sizes);
+            hashed.update(file);
+            pieces.insert(item.clone(), hashed.finish());
+        }
+    }
+    let options = custody_core::bundle::Options {
+        pinned_key: Some(&log),
+        tpm_makers: &makers,
+        pieces: Some(&pieces),
+        ..Default::default()
+    };
+    custody_core::bundle::verify(bundle, &contents, &options)
+}
+
+fn status(report: &Report, check: &str) -> Status {
+    let found = report.findings.iter().find(|f| f.check == check);
+    found
+        .unwrap_or_else(|| panic!("no {check} in {:?}", report.findings))
+        .status
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Postgres, ffmpeg, swtpm, tpm2-tools and faketime"]
+async fn a_camera_with_its_key_in_a_tpm_is_certified_and_its_clock_watched() {
+    let mut world = World::new().await;
+    let tpm = Swtpm::start(world.data.join("tpm"));
+    world.tpm_maker = Some(tpm.maker());
+    let _server = world.serve().await;
+    let key = world.data.join("unit9.key");
+    let made = enrol(&world, &tpm, &key);
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let camera = String::from_utf8(made.stdout).unwrap().trim().to_string();
+    let noted = std::fs::read_to_string(&key).unwrap();
+    assert_eq!(noted, format!("tpm2\n{}\n{camera}\n", tpm.tcti));
+    world.camera_key = key;
+
+    let out = world.record(4).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (bundle, files) = world.export(&item_in(&out.stdout)).await;
+    let report = check_chip(&world, &bundle, &files, &tpm.maker());
+    assert!(report.ok(), "{:?}", report.findings);
+    for check in [
+        "recording.chain",
+        "recording.tpm",
+        "recording.clock",
+        "recording.footage",
+    ] {
+        assert_eq!(status(&report, check), Status::Pass, "{check}");
+    }
+    assert!(capture(&bundle).tpm.is_some());
+    // Without the maker's certificate the chip is taken at the attestation key's word, and said so.
+    assert_eq!(
+        status(&world.check(&bundle, &files), "recording.tpm"),
+        Status::Note
+    );
+    // Another maker's certificate does not fit this TPM.
+    let other = Swtpm::start(world.data.join("other-tpm"));
+    let wrong = check_chip(&world, &bundle, &files, &other.maker());
+    assert_eq!(status(&wrong, "recording.tpm"), Status::Fail);
+
+    // The camera's clock is turned back a day, and it records again.
+    let mut recorded = world.record(2);
+    let mut turned = Command::new("faketime");
+    turned
+        .args(["-f", "-1d"])
+        .env("FAKETIME_DONT_FAKE_MONOTONIC", "1")
+        .arg(recorded.get_program())
+        .args(recorded.get_args());
+    let _ = &mut recorded;
+    let out = turned.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (bundle, files) = world.export(&item_in(&out.stdout)).await;
+    let report = check_chip(&world, &bundle, &files, &tpm.maker());
+    assert_eq!(
+        status(&report, "recording.clock"),
+        Status::Fail,
+        "{:?}",
+        report.findings
+    );
+    assert_eq!(status(&report, "recording.footage"), Status::Pass);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Postgres, swtpm and tpm2-tools"]
+async fn only_a_tpm_of_a_trusted_maker_that_holds_the_key_is_let_in() {
+    let mut world = World::new().await;
+    let tpm = Swtpm::start(world.data.join("tpm"));
+    let other = Swtpm::start(world.data.join("other-tpm"));
+    world.tpm_maker = Some(tpm.maker());
+    let _server = world.serve().await;
+
+    // Another maker's TPM.
+    let refused = enrol(&world, &other, &world.data.join("x.key"));
+    let why = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success() && why.contains("not signed by a maker"),
+        "{why}"
+    );
+
+    // The certificate of a good TPM with an attestation key that is not in it: the secret
+    // sealed to the two cannot be opened.
+    let good = enrol(&world, &tpm, &world.data.join("good.key"));
+    assert!(
+        good.status.success(),
+        "{}",
+        String::from_utf8_lossy(&good.stderr)
+    );
+    let database = tokio_postgres::connect(&world.database_url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    let (db, connection) = database;
+    tokio::spawn(connection);
+    let stored: String = db
+        .query_one("SELECT evidence FROM cameras", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let evidence: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    let sam = world.token("sam", Some("supervisor"));
+    let http = reqwest::Client::new();
+    let ask = json!({
+        "name": "camera.example/forged",
+        "ek_certificate": evidence["ek_certificate"],
+        "attestation_key": evidence["attestation_key"],
+    });
+    let post = |path: &str, body: &serde_json::Value| {
+        http.post(world.url(path))
+            .bearer_auth(&sam)
+            .json(body)
+            .send()
+    };
+    let challenge: serde_json::Value = post("/api/cameras/challenge", &ask)
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let answer = json!({
+        "id": challenge["id"], "secret": B64.encode([0u8; 32]), "camera_key": evidence["camera_key"],
+        "certify": evidence["certify"], "signature": "", "time": "", "time_signature": "",
+    });
+    let refused = post("/api/cameras", &answer).await.unwrap();
+    assert_eq!(refused.status().as_u16(), 400);
+    assert!(refused
+        .text()
+        .await
+        .unwrap()
+        .contains("did not open the secret"));
+    // One try for each challenge.
+    assert_eq!(
+        post("/api/cameras", &answer)
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        404
+    );
+    // Only a supervisor lets cameras in.
+    let olga = world.token("olga", None);
+    let denied = http
+        .post(world.url("/api/cameras/challenge"))
+        .bearer_auth(&olga)
+        .json(&ask);
+    assert_eq!(denied.send().await.unwrap().status().as_u16(), 403);
 }

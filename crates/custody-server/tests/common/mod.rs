@@ -55,6 +55,7 @@ pub fn config(database_url: &str, store: Arc<InMemory>, anchor: PathBuf) -> Conf
         witnesses: Vec::new(),
         witness_quorum: None,
         cameras: Vec::new(),
+        tpm_makers: Vec::new(),
     }
 }
 

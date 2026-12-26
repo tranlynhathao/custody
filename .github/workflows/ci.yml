@@ -27,7 +27,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      # swtpm stands in for a camera's chip, faketime turns its clock back.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg swtpm swtpm-tools tpm2-tools faketime
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked -- --include-ignored

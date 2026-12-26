@@ -1,5 +1,6 @@
 //! One line of the log. The bytes that are hashed are the compact JSON of [`Entry`].
 
+use crate::camera::Reading;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,11 +41,36 @@ pub struct Capture {
     pub seconds: u32,
     /// The camera closed the recording; false when it was cut off.
     pub closed: bool,
+    /// What showed the service that the camera's key is held in a TPM. Absent for a key that
+    /// is a file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tpm: Option<Box<TpmEvidence>>,
+}
+
+/// Everything in base64 is as the TPM wrote it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TpmEvidence {
+    /// The certificate of the TPM's endorsement key, signed by its maker (DER).
+    pub ek_certificate: String,
+    /// Public areas of the attestation key and of the camera's key.
+    pub attestation_key: String,
+    pub camera_key: String,
+    /// The attestation key's statement that the camera's key is in the same TPM, and its
+    /// signature.
+    pub certify: String,
+    pub signature: String,
+    /// The last readings of both clocks the service had before this recording.
+    pub before: Reading,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
+    /// A camera whose key is in a TPM was let in. Not part of any case.
+    CameraEnrolled {
+        camera: String,
+        ek_certificate_sha256: String,
+    },
     CaseOpened {
         kind: String,
         title: String,

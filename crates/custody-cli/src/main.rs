@@ -36,6 +36,10 @@ enum Command {
         /// Verifier key of a camera you trust (the key or a file with it). Repeat for several.
         #[arg(long)]
         camera: Vec<String>,
+        /// The certificate of a TPM maker you trust (PEM or DER): the chip of a camera that has
+        /// one is checked against it. Repeat for several.
+        #[arg(long)]
+        tpm_ca: Vec<PathBuf>,
         /// A checkpoint saved earlier: the bundle's log must extend it.
         #[arg(long)]
         seen: Option<PathBuf>,
@@ -163,6 +167,7 @@ fn run(cli: Cli) -> Result<bool> {
             witness,
             quorum,
             camera,
+            tpm_ca,
             seen,
             save_checkpoint,
             json,
@@ -184,6 +189,14 @@ fn run(cli: Cli) -> Result<bool> {
                 .iter()
                 .map(|k| key_or_file(k))
                 .collect::<Result<Vec<_>>>()?;
+            let mut tpm_makers = Vec::new();
+            for path in tpm_ca {
+                let file = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+                tpm_makers.extend(
+                    custody_core::tpm::certificates(&file)
+                        .with_context(|| format!("{} is not a certificate", path.display()))?,
+                );
+            }
             // Only files whose names passed the check of content/ are opened again.
             let mut pieces = BTreeMap::new();
             for (item, sizes) in piece_sizes(&bundle) {
@@ -203,6 +216,7 @@ fn run(cli: Cli) -> Result<bool> {
                     witnesses: &witnesses,
                     quorum,
                     cameras: &cameras,
+                    tpm_makers: &tpm_makers,
                     pieces: Some(&pieces),
                 },
             );

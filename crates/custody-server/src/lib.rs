@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod auth;
+mod cameras;
 pub mod error;
 pub mod export;
 pub mod keeping;
@@ -54,6 +55,8 @@ pub struct Config {
     pub witness_quorum: Option<usize>,
     /// Verifier keys of the cameras whose signed recordings are accepted.
     pub cameras: Vec<String>,
+    /// Certificates (DER) of the TPM makers whose cameras may be enrolled.
+    pub tpm_makers: Vec<Vec<u8>>,
 }
 
 pub struct App {
@@ -65,6 +68,7 @@ pub struct App {
     pub max_upload: u64,
     pub witnesses: Witnesses,
     pub cameras: Vec<String>,
+    pub tpm_makers: Vec<Vec<u8>>,
     uploading: Mutex<HashSet<String>>,
     /// The name of this process among those sharing the database.
     pub instance: String,
@@ -131,6 +135,7 @@ impl App {
             max_upload: config.max_upload,
             witnesses: Witnesses::new(&config.witnesses, config.witness_quorum)?,
             cameras: config.cameras,
+            tpm_makers: config.tpm_makers,
             uploading: Mutex::default(),
             media: tokio::sync::Semaphore::new(1),
         });
@@ -373,6 +378,8 @@ pub fn router(app: Arc<App>) -> Router {
             // The size of one second is bounded where it is read, after access is checked.
             put(recording::second).layer(DefaultBodyLimit::disable()),
         )
+        .route("/api/cameras/challenge", post(cameras::challenge))
+        .route("/api/cameras", post(cameras::enrol))
         .route("/api/recordings/{recording}", get(recording::state))
         .route(
             "/api/recordings/{recording}/finish",

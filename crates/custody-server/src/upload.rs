@@ -307,7 +307,7 @@ impl App {
         let size = row.get::<_, i64>(4) as u64;
         let capture = tx
             .query_opt(
-                "SELECT camera, head, links, closed FROM recordings WHERE upload_id = $1",
+                "SELECT camera, head, links, closed, evidence FROM recordings WHERE upload_id = $1",
                 &[&id],
             )
             .await?
@@ -318,6 +318,10 @@ impl App {
                     head: r.get(1),
                     seconds: (r.get::<_, i64>(2) - i64::from(closed)) as u32,
                     closed,
+                    tpm: r
+                        .get::<_, Option<&str>>(4)
+                        .and_then(|e| serde_json::from_str(e).ok())
+                        .map(Box::new),
                 }
             });
         let hashes: Vec<Hash> = self.chunk_hashes(&*tx, id).await?;

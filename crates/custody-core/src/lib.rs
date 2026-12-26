@@ -6,5 +6,6 @@ pub mod content;
 pub mod entry;
 pub mod merkle;
 pub mod note;
+pub mod tpm;
 
 pub use merkle::Hash;

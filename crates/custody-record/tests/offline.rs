@@ -1,7 +1,6 @@
 //! With no service to reach, everything recorded is signed and waiting. Needs ffmpeg.
 
-use custody_core::camera::{Chain, Pieces};
-use custody_core::note::VerifierKey;
+use custody_core::camera::{CameraKey, Chain, Pieces};
 use std::process::Command;
 
 #[test]
@@ -17,7 +16,7 @@ fn what_is_recorded_without_a_network_is_signed_and_kept() {
         .output()
         .unwrap();
     assert!(made.status.success());
-    let camera = VerifierKey::parse(String::from_utf8(made.stdout).unwrap().trim()).unwrap();
+    let camera = CameraKey::parse(String::from_utf8(made.stdout).unwrap().trim()).unwrap();
 
     // Nothing listens on port 9.
     let run = Command::new(binary)

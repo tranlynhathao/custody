@@ -52,6 +52,7 @@ pub enum Action {
     SetRetention,
     Delete,
     ReadLog,
+    EnrolCamera,
 }
 
 pub fn allows(global: &[Global], case: Option<CaseRole>, action: Action) -> bool {
@@ -61,7 +62,7 @@ pub fn allows(global: &[Global], case: Option<CaseRole>, action: Action) -> bool
     let writer = lead || case == Some(CaseRole::Contributor);
     let member = case.is_some();
     match action {
-        OpenCase => has(Global::Supervisor),
+        OpenCase | EnrolCamera => has(Global::Supervisor),
         ManageMembers | Export => lead,
         Upload | Redact => writer,
         ViewContent => member,
@@ -77,7 +78,7 @@ mod tests {
     use super::*;
     use Action::*;
 
-    const ALL: [Action; 12] = [
+    const ALL: [Action; 13] = [
         OpenCase,
         ManageMembers,
         ViewCase,
@@ -90,6 +91,7 @@ mod tests {
         SetRetention,
         Delete,
         ReadLog,
+        EnrolCamera,
     ];
 
     fn granted(global: &[Global], case: Option<CaseRole>) -> Vec<Action> {
@@ -122,7 +124,10 @@ mod tests {
                 SetHold
             ]
         );
-        assert_eq!(granted(&[Global::Supervisor], None), [OpenCase]);
+        assert_eq!(
+            granted(&[Global::Supervisor], None),
+            [OpenCase, EnrolCamera]
+        );
         assert_eq!(
             granted(&[Global::Records], None),
             [ViewCase, ViewHistory, SetHold, SetRetention, Delete]

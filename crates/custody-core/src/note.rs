@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 const ED25519: u8 = 0x01;
 /// The signature type of a timestamped Ed25519 checkpoint cosignature.
 const COSIGNATURE: u8 = 0x04;
-const SIG_PREFIX: &str = "\u{2014} ";
+pub(crate) const SIG_PREFIX: &str = "\u{2014} ";
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum NoteError {
@@ -25,7 +25,7 @@ pub enum NoteError {
     Checkpoint,
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty() && !name.contains(|c: char| c.is_whitespace() || c == '+')
 }
 
@@ -105,7 +105,7 @@ fn encode_key(name: &str, kind: u8, key: &VerifyingKey) -> String {
 }
 
 /// The signed text and the signature lines under it.
-fn split(note: &str) -> Result<(&str, &str), NoteError> {
+pub(crate) fn split(note: &str) -> Result<(&str, &str), NoteError> {
     let split = note.rfind("\n\n").ok_or(NoteError::Note)?;
     let (text, signatures) = (&note[..split + 1], &note[split + 2..]);
     if !signatures.ends_with('\n') {
@@ -115,7 +115,11 @@ fn split(note: &str) -> Result<(&str, &str), NoteError> {
 }
 
 /// The bytes after the key id on the first line that names this key.
-fn signature_of(signatures: &str, name: &str, id: [u8; 4]) -> Result<Vec<u8>, NoteError> {
+pub(crate) fn signature_of(
+    signatures: &str,
+    name: &str,
+    id: [u8; 4],
+) -> Result<Vec<u8>, NoteError> {
     for line in signatures.lines() {
         let rest = line.strip_prefix(SIG_PREFIX).ok_or(NoteError::Note)?;
         let (signer, data) = rest.split_once(' ').ok_or(NoteError::Note)?;

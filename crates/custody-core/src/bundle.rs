@@ -1,10 +1,11 @@
 //! A bundle is everything needed to check some items without the service.
 
-use crate::camera::Chain;
+use crate::camera::{turned_back, CameraKey, Chain};
 use crate::content::ContentDigest;
-use crate::entry::{Entry, Event, FileRecord};
+use crate::entry::{Entry, Event, FileRecord, TpmEvidence};
 use crate::merkle::{leaf_hash, verify_consistency, verify_inclusion, Hash, Tree};
 use crate::note::{Checkpoint, VerifierKey, WitnessKey};
+use crate::tpm;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -153,6 +154,8 @@ pub struct Options<'a> {
     pub quorum: Option<usize>,
     /// Verifier keys of the cameras that are trusted to have recorded.
     pub cameras: &'a [String],
+    /// Certificates (DER) of the TPM makers that are trusted to have signed endorsement keys.
+    pub tpm_makers: &'a [Vec<u8>],
     /// For each recording whose file is in the bundle, the hash of every piece its links name:
     /// see [`piece_sizes`] and [`crate::camera::Pieces`].
     pub pieces: Option<&'a BTreeMap<String, Vec<String>>>,
@@ -247,7 +250,7 @@ fn check_recordings(
             }
             continue;
         };
-        let Ok(camera) = VerifierKey::parse(&capture.camera) else {
+        let Some(camera) = CameraKey::parse(&capture.camera) else {
             report.add(
                 Status::Fail,
                 "recording.camera",
@@ -255,12 +258,16 @@ fn check_recordings(
             );
             continue;
         };
+        let kind = match camera {
+            CameraKey::File(_) => "a key kept as a file",
+            CameraKey::Tpm { .. } => "a key held in a TPM",
+        };
         if options.cameras.is_empty() {
             report.add(
                 Status::Note,
                 "recording.camera",
                 format!(
-                    "signed by {}, the key the service recorded: give the camera's key to check it",
+                    "signed by {}, {kind}, as the service recorded: give the camera's key to check it",
                     camera.name()
                 ),
             );
@@ -268,9 +275,12 @@ fn check_recordings(
             report.check(
                 options.cameras.iter().any(|k| k.trim() == capture.camera),
                 "recording.camera",
-                format!("signed by {}, a camera you name", camera.name()),
+                format!("signed by {}, {kind}, a camera you name", camera.name()),
                 format!("signed by {}, which is none of your cameras", camera.name()),
             );
+        }
+        if let CameraKey::Tpm { point, .. } = &camera {
+            check_chip(capture.tpm.as_deref(), point, options.tpm_makers, report);
         }
         let mut chain = Chain::default();
         let mut hashes = Vec::new();
@@ -308,6 +318,27 @@ fn check_recordings(
             "recording.chain",
             format!("{} seconds, each signed and in order", chain.seconds()),
         );
+        if let (CameraKey::Tpm { .. }, Some(first)) = (&camera, chain.first) {
+            let wrong = chain.disagrees.clone().or_else(|| {
+                capture
+                    .tpm
+                    .as_ref()
+                    .and_then(|t| turned_back(t.before, first))
+            });
+            match wrong {
+                Some(why) => report.add(Status::Fail, "recording.clock", why),
+                None if chain.unsafe_clock => report.add(
+                    Status::Note,
+                    "recording.clock",
+                    "the TPM had lost power without warning: its clock cannot vouch for the time",
+                ),
+                None => report.add(
+                    Status::Pass,
+                    "recording.clock",
+                    "the camera's clock kept with its TPM's",
+                ),
+            }
+        }
         if !chain.closed {
             report.add(
                 Status::Note,
@@ -328,6 +359,62 @@ fn check_recordings(
                 "the file is not what the camera signed",
             );
         }
+    }
+}
+
+/// What shows that a camera's key is in a TPM: the attestation key certified it, and the TPM
+/// that holds them has a certificate from its maker. That the two keys are in the TPM of that
+/// certificate, only the service could try, when it let the camera in.
+fn check_chip(
+    evidence: Option<&TpmEvidence>,
+    camera: &[u8; 65],
+    makers: &[Vec<u8>],
+    report: &mut Report,
+) {
+    let certified = evidence.and_then(|e| {
+        let [certificate, attestation, key, certify, signature] = [
+            &e.ek_certificate,
+            &e.attestation_key,
+            &e.camera_key,
+            &e.certify,
+            &e.signature,
+        ]
+        .map(|field| B64.decode(field).ok());
+        let (attestation, key, certify) = (attestation?, key?, certify?);
+        let attester = tpm::Public::parse(&attestation)?;
+        let held = tpm::Public::parse(&key)?;
+        let statement = tpm::Attest::parse(&certify)?;
+        let sound = attester.stays_in_its_tpm()
+            && held.stays_in_its_tpm()
+            && held.point == *camera
+            && statement.attested
+                == tpm::Attested::Certify {
+                    name: tpm::name(&key),
+                }
+            && tpm::signed(&attester.point, &certify, &signature?);
+        sound.then_some(certificate?)
+    });
+    let Some(certificate) = certified else {
+        report.add(
+            Status::Fail,
+            "recording.tpm",
+            "nothing shows that the camera's key is in a TPM",
+        );
+        return;
+    };
+    if makers.is_empty() {
+        report.add(
+            Status::Note,
+            "recording.tpm",
+            "certified by an attestation key: give the TPM maker's certificate to check the chip",
+        );
+    } else {
+        report.check(
+            makers.iter().any(|ca| tpm::signed_by(&certificate, ca)),
+            "recording.tpm",
+            "a key that cannot leave its TPM, and the TPM is from a maker you name",
+            "the TPM's certificate is not signed by a maker you name",
+        );
     }
 }
 
