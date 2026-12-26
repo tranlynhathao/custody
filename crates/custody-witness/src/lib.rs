@@ -10,6 +10,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use custody_core::camera::CameraKey;
 use custody_core::merkle::{empty_root, verify_consistency, Hash};
 use custody_core::note::{Checkpoint, Cosigner, VerifierKey, WitnessKey};
 use sha2::{Digest, Sha256};
@@ -64,6 +65,8 @@ pub struct Witness {
     /// The TPM makers whose cameras it will try.
     tpm_makers: Vec<Vec<u8>>,
     pending: Mutex<cameras::Pending>,
+    /// Cameras named to it, beside those it admitted.
+    cameras: Vec<CameraKey>,
 }
 
 struct Request {
@@ -98,7 +101,14 @@ impl Witness {
             state: Mutex::new(state),
             tpm_makers: Vec::new(),
             pending: Mutex::default(),
+            cameras: Vec::new(),
         })
+    }
+
+    /// Keep the newest link of these cameras, whose keys are files.
+    pub fn with_cameras(mut self, cameras: Vec<CameraKey>) -> Self {
+        self.cameras = cameras;
+        self
     }
 
     /// Also try the chips of cameras whose TPM one of these makers certified (DER).
@@ -181,6 +191,8 @@ pub fn router(witness: Arc<Witness>) -> Router {
         .route("/add-checkpoint", post(add))
         .route("/cameras/challenge", post(cameras::challenge))
         .route("/cameras", post(cameras::admit))
+        .route("/recordings", post(cameras::hear))
+        .route("/recordings/{recording}", get(cameras::heard))
         .route("/health", get(|| async { "ok" }))
         .layer(DefaultBodyLimit::max(16 << 10))
         .with_state(witness)

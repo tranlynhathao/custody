@@ -106,6 +106,10 @@ enum Do {
         /// A video to play as the camera's picture; a test pattern and a tone without it.
         #[arg(long)]
         source: Option<PathBuf>,
+        /// A witness to tell the newest link as each second is signed: the service then cannot
+        /// drop the end of the recording unseen.
+        #[arg(long)]
+        witness: Option<String>,
         /// Stop after this many seconds.
         #[arg(long)]
         seconds: Option<u32>,
@@ -116,6 +120,9 @@ enum Do {
         service: Service,
         #[arg(long)]
         spool: PathBuf,
+        /// A witness to tell the newest link of each recording.
+        #[arg(long)]
+        witness: Option<String>,
         /// Also tell the service that no more will come, so that it makes an item of it.
         #[arg(long)]
         finish: bool,
@@ -139,11 +146,22 @@ fn main() -> Result<()> {
             name,
             spool,
             source,
+            witness,
             seconds,
-        } => record(&service, &key, &case, &name, &spool, source, seconds),
+        } => record(
+            &service,
+            witness.as_deref(),
+            &key,
+            &case,
+            &name,
+            &spool,
+            source,
+            seconds,
+        ),
         Do::Send {
             service,
             spool,
+            witness,
             finish,
         } => {
             let mut left = 0;
@@ -152,6 +170,11 @@ fn main() -> Result<()> {
             {
                 let dir = entry?.path();
                 if dir.join("case").exists() {
+                    if let Some(witness) = &witness {
+                        if !tell(witness, &dir, service.give_up, &AtomicBool::new(true))? {
+                            eprintln!("the witness was not told of {}", dir.display());
+                        }
+                    }
                     left += usize::from(!send(&service, &dir, finish, &AtomicBool::new(true))?);
                 }
             }
@@ -347,8 +370,10 @@ fn ffmpeg(source: Option<PathBuf>, seconds: Option<u32>, dir: &Path) -> Command 
     command
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record(
     service: &Service,
+    witness: Option<&str>,
     key: &Path,
     case: &str,
     name: &str,
@@ -369,6 +394,8 @@ fn record(
     let sent = std::thread::scope(|threads| {
         // Sending goes on beside recording, and recording never waits for it.
         let sender = threads.spawn(|| send(service, &dir, false, &stopped));
+        let teller =
+            witness.map(|witness| threads.spawn(|| tell(witness, &dir, service.give_up, &stopped)));
         let recorded = (|| {
             let mut child = ffmpeg(source, seconds, &dir)
                 .spawn()
@@ -390,6 +417,11 @@ fn record(
         })();
         stopped.store(true, Ordering::Release);
         let sent = sender.join().expect("the sender does not panic");
+        if let Some(teller) = teller {
+            if !teller.join().expect("the teller does not panic")? {
+                eprintln!("the witness did not hear the newest second; `send --witness` tells it");
+            }
+        }
         recorded.and(sent)
     })?;
     ensure!(
@@ -397,6 +429,45 @@ fn record(
         "recorded, but not all of it was sent: run `custody-record send` later"
     );
     Ok(())
+}
+
+/// Sends the newest signed link of one recording to a witness, as long as new ones appear.
+/// Only the newest matters: each link names the one before it. Returns false when the witness
+/// could not be reached for too long.
+fn tell(witness: &str, dir: &Path, give_up: u64, stopped: &AtomicBool) -> Result<bool> {
+    let camera = fs::read_to_string(dir.join("camera")).context("no camera in the spool")?;
+    let client = Client::builder().timeout(Duration::from_secs(10)).build()?;
+    let url = format!("{}/recordings", witness.trim_end_matches('/'));
+    let mut answered = Instant::now();
+    let (mut newest, mut told) = (0, None);
+    loop {
+        let no_more = stopped.load(Ordering::Acquire);
+        while piece(dir, newest + 1, "link").exists() {
+            newest += 1;
+        }
+        let link = fs::read_to_string(piece(dir, newest, "link"));
+        match link {
+            Ok(link) if told != Some(newest) => {
+                let body = serde_json::json!({ "camera": camera, "link": link });
+                match client.post(&url).json(&body).send() {
+                    Ok(response) if response.status().is_success() => {
+                        (told, answered) = (Some(newest), Instant::now());
+                        continue;
+                    }
+                    Ok(response) if response.status().is_client_error() => {
+                        bail!("the witness refused: {}", response.text()?)
+                    }
+                    _ => {}
+                }
+                if answered.elapsed() > Duration::from_secs(give_up) {
+                    return Ok(false);
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            _ if no_more => return Ok(told == Some(newest)),
+            _ => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]

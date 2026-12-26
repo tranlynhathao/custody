@@ -81,9 +81,13 @@ record=${CUSTODY_RECORD:-cargo run -q -p custody-record --}
 tpm=${TPM:?set TPM to the TCTI of a TPM whose maker the running service trusts}
 maker=${TPM_CA:?set TPM_CA to the certificate of that maker}
 camera_key=$work/camera.key
-camera=$($record enrol --server "$url" --token "$sam" --tpm "$tpm" --name camera.example/unit-7 --key "$camera_key")
-item=$($record record --server "$url" --token "$olga" --key "$camera_key" --case 2026-0412 \
-  --name unit-7-camera.ts --spool "$work/spool" --source demo/footage/park.mp4 | awk '/received as item/ {print $NF}')
+witness_url=${WITNESS_URL:-http://127.0.0.1:8090}
+camera=$($record enrol --server "$url" --witness "$witness_url" --token "$sam" --tpm "$tpm" --name camera.example/unit-7 --key "$camera_key")
+# It tells the witness its newest link too, beside the service.
+said=$($record record --server "$url" --witness "$witness_url" --token "$olga" --key "$camera_key" --case 2026-0412 \
+  --name unit-7-camera.ts --spool "$work/spool" --source demo/footage/park.mp4)
+item=$(awk '/received as item/ {print $NF}' <<<"$said")
+recording=$(awk '/^recording / {print $2}' <<<"$said")
 wait_for "$item" preview
 id=$(json "$sam" -d "{\"items\":[\"$item\"],\"recipient\":\"District court, registry\"}" \
   "$url/api/cases/2026-0412/exports" | jq -r .export_id)
@@ -96,6 +100,7 @@ cp "$data/log.pub" demo/sample-camera/log.pub
 cp "$witness/witness.pub" demo/sample-camera/witness.pub
 printf '%s\n' "$camera" >demo/sample-camera/camera.pub
 cp "$maker" demo/sample-camera/tpm-maker.pem
+curl -sSf "$witness_url/recordings/$recording" >demo/sample-camera/heard.link
 # One picture of each second, for the page to show. It is not evidence and nothing checks it.
 ffmpeg -loglevel error -y -i "$work/camera/content/$item" -vf 'fps=1:round=down,scale=160:-2,tile=8x1' \
   -frames:v 1 -q:v 4 demo/sample-camera/seconds.jpg

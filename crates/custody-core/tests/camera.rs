@@ -264,3 +264,57 @@ fn an_unknown_camera_is_not_believed() {
         ["recording.camera"]
     );
 }
+
+#[test]
+fn what_was_heard_elsewhere_must_be_in_the_bundle() {
+    let links = record(&camera(), "r1", 5, true);
+    let check_heard = |bundle: &Bundle, file: &[u8], heard: &[String]| {
+        let contents: BTreeMap<String, ContentDigest> =
+            BTreeMap::from([("video1".to_string(), digest(file, CHUNK_SIZE).unwrap())]);
+        let key = log_key().verifier().encode();
+        let options = Options {
+            pinned_key: Some(&key),
+            heard,
+            ..Default::default()
+        };
+        verify(bundle, &contents, &options)
+    };
+    let found = |report: &Report, status| {
+        report
+            .findings
+            .iter()
+            .any(|f| f.check == "recording.heard" && f.status == status)
+    };
+    let whole = export(&links, &footage(0..5), true);
+    let report = check_heard(&whole, &footage(0..5), &links[5..]);
+    assert!(found(&report, Status::Pass) && !found(&report, Status::Fail));
+    assert!(found(
+        &check_heard(&whole, &footage(0..5), &[]),
+        Status::Note
+    ));
+
+    // The service kept three seconds and logged those: by itself this is a recording that the
+    // camera did not finish.
+    let cut = export(&links[..3], &footage(0..3), false);
+    let alone = check_heard(&cut, &footage(0..3), &[]);
+    assert!(!found(&alone, Status::Fail));
+    let caught = check_heard(&cut, &footage(0..3), &links[3..4]);
+    assert!(found(&caught, Status::Fail), "{:?}", caught.findings);
+    // A link of the part it kept is no complaint.
+    assert!(found(
+        &check_heard(&cut, &footage(0..3), &links[2..3]),
+        Status::Pass
+    ));
+
+    let other = record(&camera(), "r2", 2, false);
+    assert!(found(
+        &check_heard(&whole, &footage(0..5), &other[1..]),
+        Status::Fail
+    ));
+    let stranger = NoteSigner::new("camera.example/unit7", [4; 32]).unwrap();
+    let forged = record(&stranger, "r1", 9, false);
+    assert!(found(
+        &check_heard(&whole, &footage(0..5), &forged[8..]),
+        Status::Fail
+    ));
+}

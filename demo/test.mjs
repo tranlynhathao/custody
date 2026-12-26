@@ -124,15 +124,22 @@ const recordings = {
   "no maker named": (s) => (s.maker = null),
   "another maker": (s) => (s.maker = otherMaker),
   "no witness named": (s) => (s.witnesses = []),
+  "nothing heard": (s) => (s.heard = []),
+  "heard from beyond the end": (s) => linksOf(s.bundle).splice(4),
+  "heard from another camera": (s) => (s.heard = [s.heard[0].replace(/"seq":\d/, '"seq":1')]),
 };
 for (const [name, alter] of Object.entries(recordings)) {
-  const state = { ...load("sample-camera"), cameras: [cameraKey], maker: makerFile, witnesses: [cameraWitness] };
+  const state = { ...load("sample-camera"), cameras: [cameraKey], maker: makerFile, witnesses: [cameraWitness], heard: [read("sample-camera/heard.link")] };
   alter(state);
   const dir = mkdtempSync(join(tmpdir(), "custody-"));
   writeFileSync(join(dir, "bundle.json"), JSON.stringify(state.bundle));
   execFileSync("mkdir", ["-p", join(dir, "content")]);
   for (const [file, data] of state.files) writeFileSync(join(dir, "content", file), data);
-  const args = ["verify", dir, "--json", "--key", cameraLogKey, ...state.witnesses.flatMap((w) => ["--witness", w]),
+  const heard = state.heard.flatMap((note, i) => {
+    writeFileSync(join(dir, `heard-${i}`), note);
+    return ["--heard", join(dir, `heard-${i}`)];
+  });
+  const args = ["verify", dir, "--json", "--key", cameraLogKey, ...heard, ...state.witnesses.flatMap((w) => ["--witness", w]),
     ...state.cameras.flatMap((k) => ["--camera", k]), ...(state.maker ? ["--tpm-ca", state.maker] : [])];
   const run = spawnSync(binary, args, { encoding: "utf8" });
   assert.ok(run.status === 0 || run.status === 1, `recording, ${name}: ${run.stderr}`);
@@ -140,12 +147,12 @@ for (const [name, alter] of Object.entries(recordings)) {
   const report = JSON.parse(run.stdout);
   const rust = failed(report.findings);
   const tpmMakers = state.maker ? certificates(readFileSync(state.maker, "utf8")) : [];
-  const js = await verify(state.bundle, state.files, { pinnedKey: cameraLogKey, witnesses: state.witnesses, cameras: state.cameras, tpmMakers });
+  const js = await verify(state.bundle, state.files, { pinnedKey: cameraLogKey, witnesses: state.witnesses, cameras: state.cameras, tpmMakers, heard: state.heard });
   assert.deepEqual(failed(js.findings), rust, `recording, ${name}`);
   // What is only noted must match too: a chip nobody vouches for is not a pass in either.
-  const chip = (findings) => findings.filter((f) => f.check === "recording.tpm" || f.check === "recording.clock").map((f) => `${f.check} ${f.status}`);
+  const chip = (findings) => findings.filter((f) => ["recording.tpm", "recording.clock", "recording.heard"].includes(f.check)).map((f) => `${f.check} ${f.status}`);
   assert.deepEqual(chip(js.findings), chip(report.findings), `recording, ${name}`);
-  const passes = ["untouched", "no camera named", "no maker named", "no witness named"].includes(name);
+  const passes = ["untouched", "no camera named", "no maker named", "no witness named", "nothing heard"].includes(name);
   assert.equal(rust.length === 0, passes, `recording, ${name}: ${rust}`);
   compared++;
 }

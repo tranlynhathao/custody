@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use clap::Parser;
+use custody_core::camera::CameraKey;
 use custody_core::note::{Cosigner, VerifierKey};
 use custody_witness::{router, Witness};
 use std::io::Write;
@@ -22,6 +23,10 @@ struct Cli {
     /// Verifier key of a log to witness (the key or a file with it). Repeat for several.
     #[arg(long = "log", env = "WITNESS_LOG", required = true)]
     logs: Vec<String>,
+    /// Verifier key of a camera that keeps its key as a file (the key or a file with it):
+    /// the newest link it sends is kept. Cameras admitted by their TPM need not be named.
+    #[arg(long = "camera", env = "WITNESS_CAMERA")]
+    cameras: Vec<String>,
     /// The certificate of a TPM maker (PEM or DER): the chips of its cameras can be tried.
     /// Repeat for several.
     #[arg(long = "tpm-ca", env = "WITNESS_TPM_CA")]
@@ -72,7 +77,20 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("{} is not a certificate", path.display()))?,
         );
     }
-    let witness = Witness::new(signer, logs, args.data.join("state"))?.with_tpm_makers(makers);
+    let cameras = args
+        .cameras
+        .iter()
+        .map(|k| {
+            let text = match Path::new(k).is_file() {
+                true => std::fs::read_to_string(k)?,
+                false => k.clone(),
+            };
+            CameraKey::parse(&text).context("a camera's verifier key")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let witness = Witness::new(signer, logs, args.data.join("state"))?
+        .with_tpm_makers(makers)
+        .with_cameras(cameras);
     let key = witness.verifier().encode();
     std::fs::write(args.data.join("witness.pub"), &key)?;
     if let Some(path) = &args.publish {

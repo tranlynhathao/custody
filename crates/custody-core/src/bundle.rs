@@ -1,9 +1,9 @@
 //! A bundle is everything needed to check some items without the service.
 
-use crate::camera::{since, CameraKey, Chain, Since};
+use crate::camera::{since, CameraKey, Chain, Link, Since};
 use crate::content::ContentDigest;
 use crate::enrol;
-use crate::entry::{Entry, Event, FileRecord, TpmEvidence};
+use crate::entry::{Capture, Entry, Event, FileRecord, TpmEvidence};
 use crate::merkle::{leaf_hash, verify_consistency, verify_inclusion, Hash, Tree};
 use crate::note::{Checkpoint, VerifierKey, WitnessKey};
 use crate::tpm;
@@ -157,6 +157,9 @@ pub struct Options<'a> {
     pub cameras: &'a [String],
     /// Certificates (DER) of the TPM makers that are trusted to have signed endorsement keys.
     pub tpm_makers: &'a [Vec<u8>],
+    /// Signed links that a camera sent elsewhere while it recorded, as a witness holds them.
+    /// Each must be in the bundle: what the camera signed, the service did not drop.
+    pub heard: &'a [String],
     /// For each recording whose file is in the bundle, the hash of every piece its links name:
     /// see [`piece_sizes`] and [`crate::camera::Pieces`].
     pub pieces: Option<&'a BTreeMap<String, Vec<String>>>,
@@ -219,6 +222,7 @@ pub fn verify(
     check_scope(bundle, &checkpoint, &histories, &mut report);
     check_contents(bundle, &histories, contents, &mut report);
     check_recordings(bundle, &histories, contents, options, &mut report);
+    check_heard(bundle, &histories, options.heard, &mut report);
     report
 }
 
@@ -232,12 +236,7 @@ fn check_recordings(
     report: &mut Report,
 ) {
     for item in &bundle.items {
-        let capture = histories.get(&item.item).and_then(|h| {
-            h.iter().find_map(|(e, _)| match &e.event {
-                Event::Received { capture, .. } => capture.as_ref(),
-                _ => None,
-            })
-        });
+        let capture = capture_of(histories, &item.item);
         let Some(capture) = capture else {
             if !item.links.is_empty() {
                 report.add(
@@ -359,6 +358,75 @@ fn check_recordings(
                 "the file is, second for second, what the camera signed",
                 "the file is not what the camera signed",
             );
+        }
+    }
+}
+
+fn capture_of<'a>(histories: &'a Histories, item: &str) -> Option<&'a Capture> {
+    histories
+        .get(item)?
+        .iter()
+        .find_map(|(e, _)| match &e.event {
+            Event::Received { capture, .. } => capture.as_ref(),
+            _ => None,
+        })
+}
+
+/// A recording cut short before it reached the log looks like one the camera did not finish,
+/// unless someone else holds a link from beyond the cut.
+fn check_heard(bundle: &Bundle, histories: &Histories, heard: &[String], report: &mut Report) {
+    let recorded: Vec<(&BundleItem, CameraKey)> = bundle
+        .items
+        .iter()
+        .filter_map(|item| {
+            let capture = capture_of(histories, &item.item)?;
+            Some((item, CameraKey::parse(&capture.camera)?))
+        })
+        .collect();
+    if heard.is_empty() {
+        if !recorded.is_empty() {
+            report.add(
+                Status::Note,
+                "recording.heard",
+                "nothing the camera sent elsewhere is given: its newest seconds could be missing unseen",
+            );
+        }
+        return;
+    }
+    for note in heard {
+        let signed: Vec<_> = recorded
+            .iter()
+            .filter_map(|(item, camera)| Some((item, Link::open(note, camera)?.0)))
+            .collect();
+        let Some((_, link)) = signed.first() else {
+            report.add(
+                Status::Fail,
+                "recording.heard",
+                "a link that was heard is signed by no camera of this bundle",
+            );
+            continue;
+        };
+        let seconds = link.seq + u32::from(!link.last);
+        let here = signed
+            .iter()
+            .find(|(item, _)| item.links.get(link.seq as usize) == Some(note));
+        match here {
+            Some((item, _)) => report.add(
+                Status::Pass,
+                "recording.heard",
+                format!(
+                    "{} has every second up to {seconds}, the newest that was heard",
+                    item.item
+                ),
+            ),
+            None => report.add(
+                Status::Fail,
+                "recording.heard",
+                format!(
+                    "the camera signed {seconds} seconds of recording {}, and this bundle does not have them as heard",
+                    link.recording
+                ),
+            ),
         }
     }
 }

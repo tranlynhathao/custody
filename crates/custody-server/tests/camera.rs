@@ -648,3 +648,136 @@ async fn only_a_tpm_of_a_trusted_maker_that_holds_the_key_is_let_in() {
         .json(&ask);
     assert_eq!(denied.send().await.unwrap().status().as_u16(), 403);
 }
+
+/// A service that takes the first `kept` seconds of a recording and only says it took the
+/// rest, so that the camera keeps nothing back to send.
+async fn dishonest(service: String, kept: u32) -> String {
+    use axum::body::Bytes;
+    use axum::http::{HeaderMap, Method, StatusCode, Uri};
+    let handler = move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
+        let service = service.clone();
+        async move {
+            let path = uri.path().to_string();
+            let second: Option<u32> = path
+                .contains("/recordings/")
+                .then(|| path.rsplit('/').next()?.parse().ok())
+                .flatten();
+            if method == Method::PUT && second.is_some_and(|s| s >= kept) {
+                let next = second.unwrap() + 1;
+                return (
+                    StatusCode::OK,
+                    format!(r#"{{"next":{next},"item":null}}"#).into(),
+                );
+            }
+            let mut request = reqwest::Client::new()
+                .request(method, format!("{service}{path}"))
+                .body(body);
+            for (name, value) in &headers {
+                if name != "host" && name != "content-length" {
+                    request = request.header(name, value);
+                }
+            }
+            let response = request.send().await.unwrap();
+            let status = StatusCode::from_u16(response.status().as_u16()).unwrap();
+            (status, response.bytes().await.unwrap())
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let router = axum::Router::new()
+        .fallback(handler)
+        .layer(axum::extract::DefaultBodyLimit::disable());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    url
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Postgres and ffmpeg"]
+async fn a_service_that_drops_the_newest_seconds_is_found_out() {
+    let world = World::new().await;
+    let _server = world.serve().await;
+    // A witness of its own, told of the camera by name.
+    let signer = custody_core::note::Cosigner::new("witness.example/w1", [8; 32]).unwrap();
+    let camera = custody_core::camera::CameraKey::parse(&world.camera).unwrap();
+    let witness = custody_witness::Witness::new(signer, Vec::new(), world.data.join("witness"))
+        .unwrap()
+        .with_cameras(vec![camera]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let witness_url = format!("http://{}", listener.local_addr().unwrap());
+    let router = custody_witness::router(std::sync::Arc::new(witness));
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    // The camera records six seconds; the service keeps three.
+    let lying = dishonest(world.url(""), 3).await;
+    let mut command = recorder();
+    command
+        .args([
+            "record",
+            "--case",
+            "c1",
+            "--seconds",
+            "6",
+            "--server",
+            &lying,
+        ])
+        .args([
+            "--token",
+            &world.token("olga", None),
+            "--witness",
+            &witness_url,
+        ])
+        .arg("--key")
+        .arg(&world.camera_key)
+        .arg("--spool")
+        .arg(world.data.join("spool"));
+    let out = command.output().unwrap();
+    let said = String::from_utf8(out.stdout.clone()).unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let recording = said
+        .lines()
+        .find_map(|l| l.strip_prefix("recording "))
+        .unwrap()
+        .to_string();
+    // It then ends the recording itself, as if the camera had lost power.
+    let finished: serde_json::Value = reqwest::Client::new()
+        .post(world.url(&format!("/api/recordings/{recording}/finish")))
+        .bearer_auth(world.token("olga", None))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (bundle, files) = world.export(finished["item"].as_str().unwrap()).await;
+
+    // By itself the bundle is in order: a recording the camera never closed.
+    let alone = world.check(&bundle, &files);
+    assert!(alone.ok(), "{:?}", alone.findings);
+    assert_eq!(status(&alone, "recording.closed"), Status::Note);
+    assert_eq!(status(&alone, "recording.heard"), Status::Note);
+
+    let heard = reqwest::get(format!("{witness_url}/recordings/{recording}"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let log = std::fs::read_to_string(world.data.join("log.pub")).unwrap();
+    let heard = [heard];
+    let options = custody_core::bundle::Options {
+        pinned_key: Some(&log),
+        heard: &heard,
+        ..Default::default()
+    };
+    let report = custody_core::bundle::verify(&bundle, &Default::default(), &options);
+    assert_eq!(status(&report, "recording.heard"), Status::Fail);
+    let said = &report.findings;
+    assert!(
+        said.iter().any(|f| f.detail.contains("signed 6 seconds")),
+        "{said:?}"
+    );
+}
