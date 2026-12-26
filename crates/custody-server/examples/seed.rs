@@ -74,11 +74,6 @@ async fn main() -> Result<()> {
         &[],
     )
     .await?;
-    tx.execute(
-        "INSERT INTO members (case_id, user_id, role) VALUES ('big', 'olga', 'lead')",
-        &[],
-    )
-    .await?;
     log.record(
         &tx,
         draft(
@@ -92,6 +87,19 @@ async fn main() -> Result<()> {
         ),
     )
     .await?;
+    // Everyone who reads below is let in first, or the log would show reads nobody allowed.
+    for (user, role) in [("olga", "lead"), ("sam", "viewer"), ("tess", "viewer")] {
+        tx.execute(
+            "INSERT INTO members (case_id, user_id, role) VALUES ('big', $1, $2)",
+            &[&user, &role],
+        )
+        .await?;
+        let granted = Event::AccessGranted {
+            user: user.into(),
+            role: role.into(),
+        };
+        log.record(&tx, draft("big", None, "olga", granted)).await?;
+    }
     log.commit(tx).await?;
     drop(log);
 
