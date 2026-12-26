@@ -2,7 +2,7 @@
 
 [![ci](https://github.com/tranlynhathao/custody/actions/workflows/ci.yml/badge.svg)](https://github.com/tranlynhathao/custody/actions/workflows/ci.yml)
 
-A chain of custody for video evidence. From the second it is filmed to the copy handed to a court, anyone can check that nothing was changed unseen, not even by whoever runs the system.
+A chain of custody for police body-camera video. From the second it is filmed to the copy handed to a court, an auditor or the defence can check that nothing was changed unseen, not even by whoever runs the system.
 
 ![An item in the web application: a video with the areas to hide drawn on it, the sound curve with a stretch picked to be taken out, and the timeline of the areas](docs/images/item.png)
 
@@ -10,20 +10,20 @@ No real person appears in this repository's videos or pictures: the people are c
 
 ## What it does
 
-- **Signs while filming.** `custody-record`, a stand-in for a body camera, signs each second, chains it to the one before and sends it on, later if the network is gone, so a recording cut off by a power failure stays proven up to its last signed second. Its key can stay inside a TPM 2.0 chip, whose clock shows one turned back, and a witness hears each new second.
-- **Keeps a log.** Every action, reads included, goes into an append-only log as in [RFC 6962](https://www.rfc-editor.org/rfc/rfc6962) / [RFC 9162](https://www.rfc-editor.org/rfc/rfc9162), with [signed checkpoints](https://c2sp.org/tlog-checkpoint). Witnesses with keys of their own ([`tlog-witness`](https://c2sp.org/tlog-witness)) cosign only a log that grew: whoever holds the log key cannot rewrite history without them.
-- **Checks offline.** `custody verify` checks an exported bundle with no server. A second verifier in JavaScript fails the same checks on the same altered bundles.
-- **Hides.** Faces and the heads of people ([YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet), [YOLOX-s](https://github.com/Megvii-BaseDetection/YOLOX)); on request screens, and number plates and other writing on vehicles. A person corrects the areas, switches a kind off, and picks stretches of sound to silence or beep. The copy is a new item tied to the original.
-- **Serves.** Resumable uploads ([tus](https://tus.io/protocols/resumable-upload)), OIDC sign-in, roles per case in [one place](crates/custody-server/src/policy.rs), Postgres, an S3 store whose chunks are checked before they are sent, retention, legal hold and deletion that leaves a signed entry. Instances can share a database; ffmpeg runs jailed.
+- **Signs while filming.** `custody-record`, a stand-in for a body camera, signs each second, chains it to the one before and sends it on, later if the network is gone. Its key can stay inside a TPM 2.0 chip, whose clock shows one turned back, and a witness hears each new second.
+- **Keeps a log.** Every action, reads included, goes into an append-only log as in [RFC 6962](https://www.rfc-editor.org/rfc/rfc6962) / [RFC 9162](https://www.rfc-editor.org/rfc/rfc9162), with [signed checkpoints](https://c2sp.org/tlog-checkpoint). Witnesses with their own keys ([`tlog-witness`](https://c2sp.org/tlog-witness)) cosign only a log that grew.
+- **Checks offline.** `custody verify` checks an exported bundle with no server, and a second verifier in JavaScript fails the same checks on the same altered bundles.
+- **Hides.** Faces and heads ([YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet), [YOLOX-s](https://github.com/Megvii-BaseDetection/YOLOX)), on request screens and number plates. What is said is written out on the same machine ([whisper.cpp](https://github.com/ggml-org/whisper.cpp)), with phone numbers, dates, addresses and names suggested; a word pressed is silenced. A person reviews all of it, and the copy is a new item tied to the original.
+- **Serves.** Resumable uploads ([tus](https://tus.io/protocols/resumable-upload)), OIDC sign-in, roles per case in [one place](crates/custody-server/src/policy.rs), Postgres, S3, retention, legal hold and signed deletion. ffmpeg and whisper run jailed.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/architecture-dark.svg">
-  <img alt="A body camera sends each second, signed, to the HTTP API, which officers and investigators also use with tokens from an identity provider. The API queues video jobs and records every action in the log writer, which commits to Postgres and saves its last checkpoint outside the database. Each new checkpoint also goes to witnesses on other hosts, which cosign it only if the log grew. Files are kept as chunks in an S3 store. An exported bundle is checked without the server by custody verify, for a court, an auditor or the defence." src="docs/diagrams/architecture.svg">
+  <img alt="A body camera sends each signed second to the HTTP API and its newest second to witnesses. The API queues video jobs and logs every action to Postgres; witnesses cosign each checkpoint only if the log grew. Exported bundles are checked by custody verify without the server." src="docs/diagrams/architecture.svg">
 </picture>
 
 ## Try it
 
-The demo needs no service: it checks two real exports in your browser and shows which line, or which second, gives an alteration away.
+The demo needs no service: your browser checks two real exports and shows which line, or second, gives an alteration away.
 
 ```sh
 python3 -m http.server -d demo          # then open http://localhost:8000
@@ -39,7 +39,7 @@ scripts/smoke.sh                        # upload, export and verify from the com
 
 Paste the token into the page. The compose setup accepts tokens of a built-in test issuer; a deployment sets `CUSTODY_OIDC_ISSUER` and `CUSTODY_OIDC_JWKS`. Its witness shares the machine and so protects nothing; a real one runs elsewhere (`custody-witness --log LOG_KEY`), given to the service with `--witness "URL KEY"`.
 
-A camera, and checking what comes out (`keygen` makes a key kept as a file instead; `--tpm-ca` also names the TPM makers to the service and the witness):
+A camera, and checking what comes out (`keygen` makes a key file instead of a TPM key):
 
 ```sh
 custody-record enrol --server URL --token TOKEN --name camera.example/unit-7 --key camera.key --witness URL   # key in the TPM
@@ -56,7 +56,7 @@ The attacker in these tests runs the system and can write to the database and th
 |---|---|
 | Change, drop, move or fake a second of signed footage | `recording.chain` or `recording.footage` fails |
 | Turn the camera's clock back | `recording.clock` fails (TPM cameras) |
-| Keep the newest seconds from the log before the recording is finished | `recording.heard` fails with what a witness heard; without one, **not detected** ([test](crates/custody-server/tests/camera.rs)) |
+| Hide the newest seconds of an unfinished recording | `recording.heard` fails with what a witness heard; without one, **not detected** ([test](crates/custody-server/tests/camera.rs)) |
 | Edit a log row | `verify` fails; the service refuses to restart |
 | Swap a file in the store, even with its chunk list | Not served; a bundle holding it fails `content.match` |
 | Cut the end of the log | Restart refused; with the saved checkpoint removed too, only a checkpoint held elsewhere shows it |
@@ -68,7 +68,7 @@ The attacker in these tests runs the system and can write to the database and th
 
 ## What the detectors miss
 
-A face counts as left visible when less than 80 % of its annotated box would be pixelated. On 500 images with 830 faces from [Open Images](https://storage.googleapis.com/openimages/web/index.html):
+A face counts as left visible when under 80 % of its box would be pixelated. On 500 [Open Images](https://storage.googleapis.com/openimages/web/index.html) pictures with 830 faces:
 
 | Face height | Faces | Faces alone | Faces and heads |
 |---|---|---|---|
@@ -78,21 +78,25 @@ A face counts as left visible when less than 80 % of its annotated box would be 
 | all | 830 | 11.4 % | **5.7 %** |
 | picture hidden that is no annotated face | | 6.1 % | **10.8 %** |
 
-Everything was chosen on 500 **other** images ([operating points](bench/faces/results.md), [script](bench/faces/measure.py)). Pictures damaged as a body camera's are do worse ([table](bench/conditions/results.md)): the 5.7 % becomes 11.1 % with motion blur of 2 % of the width, 12.3 % under heavy H.264 compression, 15.5 % tilted by 45°, and 36.6 % with a tenth of the light, which lightening dark frames brings back to 9.6 %.
-
-Screens and number plates are looked for only when asked, and either can be switched off again before a copy is made. On pictures their rules were not chosen on, 21.1 % of 492 number plates and 3.6 % of 167 screens are left visible, at the price of another 11 % of the picture in each case ([table](bench/things/results.md)). The plate rule also hides other writing on vehicles.
-
-In the demo footage all four people are hidden in 120 of 120 frames; searching its 8 s takes 55 s on a 4-core GitHub runner ([footage.rs](crates/custody-video/tests/footage.rs)).
+Settings were chosen on 500 **other** images ([operating points](bench/faces/results.md)). Damage does harm: the 5.7 % becomes 11.1 % with motion blur, 15.5 % tilted 45°, and 36.6 % with a tenth of the light (9.6 % once lightened) ([table](bench/conditions/results.md)). Asked to hide screens and number plates, 3.6 % of 167 screens and 21.1 % of 492 plates stay visible ([table](bench/things/results.md)).
 
 These are not body-camera recordings of real people: **the output is a draft for a person to correct, not a redaction**.
 
+## What muting leaves audible
+
+Times of words from a speech model are off by up to half a second, so muting exactly a chosen word leaves it audible to another model 39 % of the time. The product takes 0.3 s more before and 0.4 s after: then **4 of 399 words (1.0 %) are still heard**, and about two and a half neighbouring words go with each one. Suggestions miss things: on four recorded calls, 53 % of people's names were suggested whole and 31 % had been written out wrongly. That was read-out books and telephone calls, not street sound ([method and numbers](bench/speech/results.md)).
+
+## Under load
+
+On one GitHub runner, with 10,000 items in a case and 1,000,000 lines in the log ([method and numbers](bench/load/results.md)): the service starts in under 3 s, `verify` checks the whole log in about 4 s, and 50 uploads of 200 MB at once all finish in under a minute. The case page showed all 10,000 items at once and took 4 s and thousands of logged reads; it now shows 100 in 0.2 s. While uploads finish, opening an item can still take 3 s.
+
 ## What it cannot do
 
-- A person has to watch and listen before a copy leaves. Name tags and documents are left as they are, nothing recognises speech, and only the first sound track is kept (as FLAC where stretches are taken out).
-- The TPM in the tests and the demo is swtpm, a software one: it shows the checks, not that a key is safe from someone holding the camera. A clock set forward, or back by less than the time the camera was off, is not caught.
+- A person has to watch and listen before a copy leaves. Name tags and documents are left as they are, speech is English only, and only the first sound track is kept (as FLAC where stretches are taken out).
+- The TPM in the tests and demo is swtpm, a software one: it shows the checks, not that a key is safe from someone holding the camera. A clock set forward, or back by less than the time the camera was off, is not caught.
 - A witness helps only if someone else runs it, and lines newer than its last visit (10 s) can still be rewritten.
 - Two instances share one Postgres and one key directory. No TLS of its own.
-- The ffmpeg jail is Linux only (Landlock, kernel 5.13 or later); it does not stop a kernel bug.
+- The ffmpeg jail is Linux only (Landlock); it does not stop a kernel bug.
 - Not reviewed by anyone outside, and not a certified evidence system. [Trillian](https://github.com/google/trillian) and [Rekor](https://docs.sigstore.dev/logging/overview/) are transparency logs built for scale; [Axon Evidence](https://www.axon.com/products/axon-evidence) is what agencies buy.
 
 ## Development
@@ -101,16 +105,9 @@ These are not body-camera recordings of real people: **the output is a draft for
 cargo test                              # service tests are listed as ignored without Postgres
 CUSTODY_TEST_DATABASE_URL=postgres://user@127.0.0.1/postgres cargo test -- --include-ignored   # needs ffmpeg
 node demo/test.mjs target/debug/custody # the two verifiers agree
-(cd e2e && npm ci && E2E_DATABASE_URL=postgres://user@127.0.0.1/empty_database node web.mjs ../target/debug/custody-server)
-cargo +nightly fuzz run verify          # needs cargo-fuzz
 ```
 
-| Path | Holds |
-|---|---|
-| `crates/custody-core` | hashing, Merkle tree, checkpoints, camera links, verification; no I/O |
-| `crates/custody-cli`, `-server`, `-witness`, `-record` | `custody verify`, the service, the witness, the camera stand-in |
-| `crates/custody-video` | ffmpeg and its jail, the detectors, tracks, pixelation, sound |
-| `web`, `demo` | web application and static demo, no build step |
+[CI](.github/workflows/ci.yml) also drives the web application in a browser and fuzzes the verifier. Code is in `crates` (`custody-core` is hashing, the tree and verification, with no I/O), with `web` and `demo` needing no build step.
 
 ## Licence
 
