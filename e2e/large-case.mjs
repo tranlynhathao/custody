@@ -23,13 +23,21 @@ const started = Date.now();
 await page.goto(`${base}/#/case/big`, { timeout: 600_000 });
 await page.locator(".item").first().waitFor({ timeout: 600_000 });
 const shown = (Date.now() - started) / 1000;
-await page.waitForLoadState("networkidle", { timeout: 900_000 });
-const settled = (Date.now() - started) / 1000;
+// Until the log has stopped growing: every thumbnail fetched is a line in it.
+let [last, quiet] = [await lines(), 0];
+let settled = shown;
+while (quiet < 5) {
+  await page.waitForTimeout(2000);
+  const now = await lines();
+  quiet = now === last ? quiet + 1 : 0;
+  if (now !== last) settled = (Date.now() - started) / 1000;
+  last = now;
+}
 const listed = await page.locator(".item").count();
 console.log("| opening the case page in a browser | measured |\n|---|---|");
 console.log(`| items on the page | ${listed} |`);
 console.log(`| first items shown after | ${shown.toFixed(1)} s |`);
-console.log(`| quiet after | ${settled.toFixed(1)} s |`);
+console.log(`| the log stops growing after | ${settled.toFixed(1)} s |`);
 console.log(`| thumbnails asked for | ${thumbnails} |`);
 console.log(`| lines the visit added to the log | ${(await lines()) - before} |`);
 await browser.close();

@@ -182,9 +182,13 @@ def main():
         except Exception as e:  # noqa: BLE001 - every refusal is counted
             errors.append(str(e))
 
+    # One request that touches nothing tells a busy process from a busy database.
+    idle = []
+
     def probe():
         while not done.is_set():
             try:
+                idle.append(timed(lambda: request("GET", "/health", olga))[0])
                 probes.append(timed(lambda: request("GET", f"/api/items/{ids[len(probes) % len(ids)]}", olga))[0])
             except Exception as e:  # noqa: BLE001
                 errors.append(f"while uploading: {e}")
@@ -198,9 +202,10 @@ def main():
     watcher.join()
     measured(f"{uploaders} uploads of {mb_each} MB at once",
              f"{len(took)} finished, {seconds:.0f} s, {len(took) * size / 1e6 / seconds:.0f} MB/s together, slowest {max(took, default=0):.0f} s")
-    if probes:
-        measured("open an item during the uploads, median / 99 % / worst",
-                 f"{quantile(probes, 0.5) * 1000:.0f} / {quantile(probes, 0.99) * 1000:.0f} / {max(probes) * 1000:.0f} ms")
+    for what, times in [("/health", idle), ("open an item", probes)]:
+        if times:
+            measured(f"{what} during the uploads, median / 99 % / worst ({len(times)} times)",
+                     f"{quantile(times, 0.5) * 1000:.0f} / {quantile(times, 0.99) * 1000:.0f} / {max(times) * 1000:.0f} ms")
     measured("requests refused or failed during the uploads", f"{len(errors)}" + (f", first: {errors[0][:200]}" if errors else ""))
     measured("server memory at most", f"{server.peak_mb():.0f} MB")
     server.stop()
