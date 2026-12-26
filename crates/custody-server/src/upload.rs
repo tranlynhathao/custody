@@ -272,19 +272,26 @@ impl App {
     ) -> Result<()> {
         let hash = leaf_hash(&data);
         self.chunks.put(id, index, data.into()).await?;
-        let db = self.db.get().await?;
+        let mut db = self.db.get().await?;
+        let tx = db.transaction().await?;
+        // Progress only: what a crash loses is sent again. Not waiting for the disk here keeps
+        // fifty uploads from holding up everyone's reads, and the commit that records the item
+        // flushes these before it, so what the log says was received is as durable as before.
+        tx.batch_execute("SET LOCAL synchronous_commit TO OFF")
+            .await?;
         if complete {
-            db.execute(
+            tx.execute(
                 "INSERT INTO chunks (item_id, idx, hash) VALUES ($1, $2, $3) ON CONFLICT (item_id, idx) DO UPDATE SET hash = $3",
                 &[&id, &(index as i64), &hash.as_slice()],
             )
             .await?;
         }
-        db.execute(
+        tx.execute(
             "UPDATE uploads SET received = $2 WHERE id = $1",
             &[&id, &(received as i64)],
         )
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
