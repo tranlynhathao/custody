@@ -54,7 +54,6 @@ async fn main() -> Result<()> {
         witness_quorum: None,
         cameras: Vec::new(),
         tpm_makers: Vec::new(),
-        transcriber: None,
     })
     .await?;
 
