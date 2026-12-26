@@ -39,7 +39,7 @@ impl Default for Limits {
     }
 }
 
-fn command(program: &str, limits: Limits) -> Command {
+pub(crate) fn command(program: impl AsRef<std::ffi::OsStr>, limits: Limits) -> Command {
     let mut command = Command::new(program);
     let path = std::env::var_os("PATH").unwrap_or_default();
     command
@@ -99,7 +99,11 @@ fn ffmpeg(limits: Limits) -> Command {
 }
 
 /// Lets the process read `source`, create files beside `target`, and nothing else of ours.
-fn confine(command: &mut Command, source: &[&Path], target: Option<&Path>) -> Result<()> {
+pub(crate) fn confine(
+    command: &mut Command,
+    source: &[&Path],
+    target: Option<&Path>,
+) -> Result<()> {
     let folder = match target {
         Some(t) => Some(t.parent().context("the target has no folder")?),
         None => None,
@@ -134,6 +138,7 @@ impl Watchdog {
 
 /// A running ffmpeg. Its error text is collected so that a full pipe cannot stall it.
 pub struct Process {
+    name: String,
     child: Child,
     errors: Option<std::thread::JoinHandle<String>>,
     _watchdog: Watchdog,
@@ -141,7 +146,8 @@ pub struct Process {
 
 impl Process {
     fn start(mut command: Command, limits: Limits) -> Result<Self> {
-        let mut child = command.spawn().context("start ffmpeg")?;
+        let name = command.get_program().to_string_lossy().into_owned();
+        let mut child = command.spawn().with_context(|| format!("start {name}"))?;
         let mut stderr = child.stderr.take().context("stderr")?;
         let errors = std::thread::spawn(move || {
             let mut kept = Vec::new();
@@ -153,6 +159,7 @@ impl Process {
         });
         let watchdog = Watchdog::over(&child, limits.wall);
         Ok(Self {
+            name,
             child,
             errors: Some(errors),
             _watchdog: watchdog,
@@ -170,7 +177,8 @@ impl Process {
             .unwrap_or_default();
         ensure!(
             status.success(),
-            "ffmpeg stopped ({status}): {}",
+            "{} stopped ({status}): {}",
+            self.name,
             errors.trim()
         );
         Ok(())
@@ -185,7 +193,7 @@ impl Drop for Process {
     }
 }
 
-fn run(command: Command, limits: Limits) -> Result<()> {
+pub(crate) fn run(command: Command, limits: Limits) -> Result<()> {
     Process::start(command, limits)?.finish()
 }
 

@@ -75,5 +75,11 @@ th { color: var(--muted); font-weight: 500; border-top: 0; }
 .wave .cut.beep { background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--warn) 45%, transparent) 0 6px, transparent 6px 12px); border-color: var(--warn); }
 .stretches { display: grid; gap: .3rem; margin-bottom: .5rem; }
 .stretch input { width: 6.5rem; }
+.speech:empty { display: none; }
+.words { line-height: 2; }
+.words .word { font: inherit; background: none; border: 0; border-radius: 4px; padding: 0 .15rem; color: inherit; }
+.words .word:hover { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.words .word.suggested { text-decoration: underline 2px var(--warn); text-underline-offset: 3px; }
+.words .word.out { background: color-mix(in srgb, var(--bad) 30%, transparent); text-decoration: line-through; }
 .want { display: inline-flex; gap: .3rem; align-items: center; }
 .kinds:empty { display: none; }

@@ -19,6 +19,7 @@ use custody_video::detect::{self, Detector};
 use custody_video::ffmpeg::{self, Limits};
 use custody_video::person::PersonDetector;
 use custody_video::redact::{self, Plates};
+use custody_video::speech::{self, Word};
 use custody_video::track::{Kind as Area, Regions};
 use futures::StreamExt;
 use object_store::{path::Path as Key, ObjectStore, PutPayload};
@@ -44,6 +45,7 @@ pub enum Kind {
     Preview,
     Detect(Wanted),
     Render,
+    Transcribe,
 }
 
 impl Kind {
@@ -52,6 +54,7 @@ impl Kind {
             Kind::Preview => "preview",
             Kind::Detect(_) => "detect",
             Kind::Render => "render",
+            Kind::Transcribe => "transcribe",
         }
     }
 }
@@ -163,6 +166,7 @@ impl App {
                 Kind::Preview => app.make_preview(&item).await.map(|()| None),
                 Kind::Detect(wanted) => app.detect(&item, wanted).await.map(|()| None),
                 Kind::Render => app.render(&item, &who).await.map(Some),
+                Kind::Transcribe => app.write_out(&item).await.map(|()| None),
             };
             let _ = match outcome {
                 Ok(result) => app.set_job(&job, "done", None, result.as_deref()).await,
@@ -294,6 +298,26 @@ impl App {
         db.execute(
             "INSERT INTO regions (item_id, found) VALUES ($1, $2) ON CONFLICT (item_id) DO UPDATE SET found = $2",
             &[&item, &serde_json::to_string(&regions)?],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn write_out(&self, item: &str) -> Result<()> {
+        let (_, size, _) = self.live_item(item).await?;
+        let transcriber = self.transcriber.clone().ok_or(Error::Conflict(NO_MODEL))?;
+        let scratch = Scratch::new()?;
+        let source = self.materialize(item, size, &scratch).await?;
+        // The model's program may write in this folder and nowhere else, so not beside the copy.
+        let work = Scratch::new()?;
+        let words =
+            blocking(move || transcriber.words(&source, &work.0, Limits::default())).await?;
+        let db = self.db.get().await?;
+        // Deleted while it was being listened to: what was said must not outlive the file.
+        db.execute(
+            "INSERT INTO transcripts (item_id, words) SELECT id, $2 FROM items WHERE id = $1 AND deleted_at IS NULL \
+             ON CONFLICT (item_id) DO UPDATE SET words = $2",
+            &[&item, &serde_json::to_string(&words)?],
         )
         .await?;
         Ok(())
@@ -440,6 +464,55 @@ pub async fn redact(
     drop(db);
     let job = app.start_job(Kind::Render, &id, &who.user).await?;
     Ok((StatusCode::ACCEPTED, Json(json!({ "job": job }))))
+}
+
+const NO_MODEL: &str = "this service has no speech model";
+
+pub async fn transcribe(
+    State(app): State<Arc<App>>,
+    who: Principal,
+    Path(id): Path<String>,
+) -> Result<(StatusCode, Json<Value>)> {
+    let item = app.item(&who, &id, Action::Redact).await?;
+    if item.deleted_at.is_some() {
+        return Err(Error::NotFound);
+    }
+    if app.transcriber.is_none() {
+        return Err(Error::Conflict(NO_MODEL));
+    }
+    let job = app.start_job(Kind::Transcribe, &id, &who.user).await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "job": job }))))
+}
+
+/// What was said, and what in it is suggested for taking out. It is the content of the
+/// evidence, so reading it is recorded.
+pub async fn transcript(
+    State(app): State<Arc<App>>,
+    who: Principal,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    let item = app.item(&who, &id, Action::ViewContent).await?;
+    let db = app.db.get().await?;
+    let row = db
+        .query_opt("SELECT words FROM transcripts WHERE item_id = $1", &[&id])
+        .await?;
+    drop(db);
+    let words: Option<Vec<Word>> = match row {
+        Some(row) => Some(serde_json::from_str(row.get(0))?),
+        None => None,
+    };
+    let suggestions = words.as_deref().map(speech::suggest).unwrap_or_default();
+    if words.is_some() {
+        app.record_view(&who, &item.case, Some(&id), "transcript")
+            .await?;
+    }
+    Ok(Json(json!({
+        "available": app.transcriber.is_some(),
+        "words": words,
+        "suggestions": suggestions,
+        "pad": [speech::PAD_BEFORE, speech::PAD_AFTER],
+        "jobs": app.job_list(&id).await?,
+    })))
 }
 
 /// What the detector found and what a person saved. Reading them says where people stood,

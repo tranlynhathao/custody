@@ -57,6 +57,8 @@ pub struct Config {
     pub cameras: Vec<String>,
     /// Certificates (DER) of the TPM makers whose cameras may be enrolled.
     pub tpm_makers: Vec<Vec<u8>>,
+    /// The speech model that writes out what is said, when there is one.
+    pub transcriber: Option<custody_video::speech::Transcriber>,
 }
 
 pub struct App {
@@ -69,6 +71,7 @@ pub struct App {
     pub witnesses: Witnesses,
     pub cameras: Vec<String>,
     pub tpm_makers: Vec<Vec<u8>>,
+    pub transcriber: Option<custody_video::speech::Transcriber>,
     uploading: Mutex<HashSet<String>>,
     /// The name of this process among those sharing the database.
     pub instance: String,
@@ -136,6 +139,7 @@ impl App {
             witnesses: Witnesses::new(&config.witnesses, config.witness_quorum)?,
             cameras: config.cameras,
             tpm_makers: config.tpm_makers,
+            transcriber: config.transcriber,
             uploading: Mutex::default(),
             media: tokio::sync::Semaphore::new(1),
         });
@@ -369,6 +373,10 @@ pub fn router(app: Arc<App>) -> Router {
             get(media::regions).put(media::save_regions),
         )
         .route("/api/items/{id}/redactions", post(media::redact))
+        .route(
+            "/api/items/{id}/transcript",
+            get(media::transcript).post(media::transcribe),
+        )
         .route("/api/items/{id}/preview", get(media::preview))
         .route("/api/items/{id}/thumbnail", get(media::thumbnail))
         .route("/api/items/{id}/waveform", get(media::waveform))

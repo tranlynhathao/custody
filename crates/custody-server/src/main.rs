@@ -82,6 +82,13 @@ struct Serve {
     /// enrolled. Repeat for several.
     #[arg(long = "tpm-ca", env = "CUSTODY_TPM_CA")]
     tpm_makers: Vec<PathBuf>,
+    /// `whisper-cli` of whisper.cpp, to write out what is said in a video for the person who
+    /// takes out sound. Needs --whisper-model.
+    #[arg(long, env = "CUSTODY_WHISPER", requires = "whisper_model")]
+    whisper: Option<PathBuf>,
+    /// A model for it, such as ggml-base.en.bin.
+    #[arg(long, env = "CUSTODY_WHISPER_MODEL", requires = "whisper")]
+    whisper_model: Option<PathBuf>,
     /// How many witnesses must have signed what is exported; all of them unless given.
     #[arg(long, env = "CUSTODY_WITNESS_QUORUM")]
     witness_quorum: Option<usize>,
@@ -192,6 +199,19 @@ async fn serve(args: Serve) -> Result<()> {
         witness_quorum: args.witness_quorum,
         cameras,
         tpm_makers,
+        transcriber: match (args.whisper, args.whisper_model) {
+            (Some(program), Some(model)) => {
+                for path in [&program, &model] {
+                    anyhow::ensure!(path.is_file(), "{} is not a file", path.display());
+                }
+                // Absolute, so that the confined process is granted what it opens.
+                Some(custody_video::speech::Transcriber {
+                    program: program.canonicalize()?,
+                    model: model.canonicalize()?,
+                })
+            }
+            _ => None,
+        },
     })
     .await?;
     tokio::spawn(app.clone().keep_house(std::time::Duration::from_secs(10)));

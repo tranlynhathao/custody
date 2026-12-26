@@ -244,9 +244,12 @@ pub async fn delete(
         &[&id, &time],
     )
     .await?;
-    // Areas found in a deleted video say where people stood in it.
-    tx.execute("DELETE FROM regions WHERE item_id = $1", &[&id])
-        .await?;
+    // Areas found in a deleted video say where people stood in it, and a transcript says what
+    // they said.
+    for table in ["regions", "transcripts"] {
+        let delete = format!("DELETE FROM {table} WHERE item_id = $1");
+        tx.execute(&delete, &[&id]).await?;
+    }
     log.record(
         &tx,
         Draft {

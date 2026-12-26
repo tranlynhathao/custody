@@ -351,6 +351,69 @@ function editor(itemId, video, state, canEdit) {
     stretches();
   }).catch((e) => soundList.replaceChildren(el("p", { class: "muted" }, `The sound could not be read: ${e.message}`)));
 
+  // What was said: a press on a word takes its stretch out, or puts it back.
+  const speech = el("div", { class: "speech" });
+  let said = null;
+  const WHY = { phone: "phone number", number: "long number", date_of_birth: "date of birth", date: "date", address: "address", name: "name" };
+  const cut = (word) => regions.sound.some((s) => s.from <= (word.from + word.to) / 2 && s.to > (word.from + word.to) / 2);
+  // One stretch over these words, with the margin the model's times need, joined to what it touches.
+  function takeOut(first, last) {
+    const [before, after] = said.pad;
+    let from = Math.max(0, said.words[first].from - before);
+    let to = said.words[last].to + after;
+    if (seconds) to = Math.min(seconds, to);
+    const apart = regions.sound.filter((s) => s.to < from || s.from > to);
+    const joined = regions.sound.filter((s) => !(s.to < from || s.from > to));
+    from = Math.min(from, ...joined.map((s) => s.from));
+    to = Math.max(to, ...joined.map((s) => s.to));
+    regions.sound = apart;
+    addStretch(from, to);
+  }
+  function putBack(word) {
+    const middle = (word.from + word.to) / 2;
+    regions.sound = regions.sound.filter((s) => !(s.from <= middle && s.to > middle));
+    changed();
+  }
+  function transcript() {
+    if (!said?.words) return;
+    const why = new Map();
+    for (const s of said.suggestions) for (let i = s.first; i <= s.last; i++) why.set(i, WHY[s.why]);
+    const words = said.words.map((word, i) => el("button", {
+      class: `word${why.has(i) ? " suggested" : ""}${cut(word) ? " out" : ""}`,
+      title: `${why.has(i) ? `suggested: ${why.get(i)}, ` : ""}${word.from.toFixed(1)} s`,
+      "aria-pressed": String(cut(word)),
+      onclick: () => {
+        video.currentTime = word.from;
+        if (canEdit) (cut(word) ? putBack(word) : takeOut(i, i));
+      },
+    }, word.text));
+    const open = said.suggestions.filter((s) => !said.words.slice(s.first, s.last + 1).every(cut));
+    speech.replaceChildren(
+      el("h3", {}, "What is said"),
+      said.words.length ? el("p", { class: "words" }, ...words.flatMap((w) => [w, " "])) : el("p", { class: "muted" }, "No words were heard."),
+      canEdit && open.length > 0 && el("button", { onclick: () => open.forEach((s) => takeOut(s.first, s.last)) }, `Take out all ${open.length} suggested`),
+      el("p", { class: "muted" }, "Underlined words look like a number, a date, an address or a name. The model mishears and the suggestions miss things: listen to the whole video before saving."));
+  }
+  async function listen() {
+    said = await get(`/api/items/${itemId}/transcript`);
+    const running = said.jobs.some((j) => j.kind === "transcribe" && (j.status === "queued" || j.status === "running"));
+    const failed = said.jobs.filter((j) => j.kind === "transcribe").at(-1);
+    if (said.words) return transcript();
+    if (running) {
+      speech.replaceChildren(el("p", { class: "muted" }, "Writing out what is said…"));
+      const timer = setTimeout(act(listen), 1500);
+      cleanup.push(() => clearTimeout(timer));
+    } else if (said.available && canEdit) {
+      speech.replaceChildren(
+        failed?.status === "failed" ? el("p", { class: "muted" }, `It could not be written out: ${failed.error}`) : "",
+        el("button", { onclick: act(async () => {
+          await api(`/api/items/${itemId}/transcript`, { method: "POST" });
+          await listen();
+        }) }, "Write out what is said"));
+    }
+  }
+  act(listen)();
+
   const at = (e) => {
     const box = wave.getBoundingClientRect();
     return clamp((e.clientX - box.left) / box.width) * seconds;
@@ -387,6 +450,7 @@ function editor(itemId, video, state, canEdit) {
   }
 
   function stretches() {
+    transcript();
     if (!seconds || wave.hidden) return;
     wave.querySelectorAll(".cut").forEach((n) => n.remove());
     for (const span of regions.sound) {
@@ -521,6 +585,7 @@ function editor(itemId, video, state, canEdit) {
       canEdit && find, canEdit && want("screens", "and screens"), canEdit && want("plates", "and number plates"), canEdit && save, canEdit && render,
       canEdit && el("button", { onclick: () => { if (seconds && !wave.hidden) addStretch(video.currentTime, Math.min(seconds, video.currentTime + 2)); } }, "Take out sound here")),
     soundList,
+    speech,
     canEdit && el("p", { class: "muted" }, "Drag on the picture to add an area, drag an area to move it, its corner to resize it. Drag across the sound curve to take a stretch out. The detectors miss things: watch and listen to the whole video before saving."),
     kinds,
     lanes,
