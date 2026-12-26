@@ -2,7 +2,7 @@
 """How well can sound be taken out by choosing words? Runs in .github/workflows/speech.yml.
 
     measure.py timing     # how far the model's word times are from where the words are
-    measure.py muting     # can another model still hear a word after it was taken out
+    measure.py muting wav2vec|whisper   # can this other model still hear a word after it was taken out
     measure.py names      # how many spoken names and dates the suggestions find (Earnings-21)
     measure.py synthetic  # the same for phone numbers, birth dates, addresses (made-up, spoken by a voice model)
 
@@ -219,6 +219,10 @@ COMMON = set("that with have this from they were which their there would about c
 
 
 def muting():
+    listener, hear, count = {
+        "wav2vec": ("wav2vec2 large", hear_wav2vec, 400),
+        "whisper": ("whisper small.en", hear_whisper, 120),
+    }[sys.argv[2]]
     utterances = librispeech("test-clean", 400)
     files = [matroska(flac, WORK / "test" / f"{name}.mkv") for name, flac, _ in utterances]
     written = product(files, WORK / "test-said")
@@ -257,20 +261,19 @@ def muting():
     print(f"\n## After muting, test-clean, {len(chosen)} utterances, one chosen word each\n")
     print(f"The transcript (base.en) shows {matched_words / total_words:.1%} of the words as they were said; only those can be chosen from it.\n")
     labels = list(chosen[0][3])
-    for listener, hear, count in [("wav2vec2 large", hear_wav2vec, len(chosen)), ("whisper small.en", hear_whisper, 150)]:
-        print(f"\n### {listener}, {count} words\n")
-        print("| what was taken out | the word is still heard | other words lost with it, per word |")
-        print("|---|---|---|")
-        for label in labels:
-            sounds = [wav(outputs[label][0], WORK / "muted" / f"{name}-{labels.index(label)}.wav") for name, _, _, outputs in chosen[:count]]
-            heard = hear(sounds)
-            still = lost = 0
-            for words, (name, truth, i, outputs) in zip(heard, chosen[:count]):
-                still += any(a == i for a, _ in align([w for w, _, _ in truth], words))
-                span = outputs[label][1]
-                if span:
-                    lost += sum(k != i and span[0] <= (a + b) / 2 < span[1] for k, (_, a, b) in enumerate(truth))
-            print(f"| {label} | {still}/{count} = {still / count:.1%} | {lost / count:.2f} |", flush=True)
+    chosen = chosen[:count]
+    print(f"\n### {listener}, {len(chosen)} words\n")
+    print("| what was taken out | the word is still heard | other words lost with it, per word |")
+    print("|---|---|---|")
+    for label in labels:
+        sounds = [wav(outputs[label][0], WORK / "muted" / f"{name}-{labels.index(label)}.wav") for name, _, _, outputs in chosen]
+        still = lost = 0
+        for words, (name, truth, i, outputs) in zip(hear(sounds), chosen):
+            still += any(a == i for a, _ in align([w for w, _, _ in truth], words))
+            span = outputs[label][1]
+            if span:
+                lost += sum(k != i and span[0] <= (a + b) / 2 < span[1] for k, (_, a, b) in enumerate(truth))
+        print(f"| {label} | {still}/{len(chosen)} = {still / len(chosen):.1%} | {lost / len(chosen):.2f} |", flush=True)
 
 
 # ---- suggestions on real speech ----
@@ -290,7 +293,7 @@ def names():
         calls.append((call, sound, tokens, entities))
     written = product([c[1] for c in calls], WORK / "calls-said")
 
-    kinds = ["PERSON", "DATE"]
+    kinds = ["PERSON", "DATE naming a month", "DATE without a month"]
     score = {k: {"all": 0, "whole": 0, "part": 0, "none": 0, "not written": 0} for k in kinds}
     proper = {"PERSON", "ORG", "GPE", "LOC", "NORP", "PRODUCT", "EVENT", "FAC", "WORK_OF_ART", "LAW", "LANGUAGE", "DATE", "MONEY", "TIME"}
     name_words = name_right = words = 0
@@ -304,6 +307,9 @@ def names():
         name_words += len(named)
         name_right += len(named & right)
         for kind, at in entities.values():
+            if kind == "DATE":
+                month = any(bare(tokens[i]).title() in MONTH for i in at)
+                kind = "DATE naming a month" if month else "DATE without a month"
             if kind not in score:
                 continue
             here = [match[i] for i in at if i in match]

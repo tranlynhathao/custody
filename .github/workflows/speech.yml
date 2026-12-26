@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [timing, muting, names, synthetic]
+        part: [muting wav2vec, muting whisper, names]
     env:
       WHISPER: ${{ github.workspace }}/target/whisper/build/bin/whisper-cli
       MODELS: ${{ github.workspace }}/target/whisper/models
@@ -32,11 +32,11 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - run: scripts/whisper.sh target/whisper "$WHISPER_VERSION" base.en small.en
       - run: cargo build --release --locked -p custody-video --example speech
-      - if: matrix.part == 'muting'
+      - if: matrix.part == 'muting wav2vec'
         run: pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu && pip install transformers==4.57.3
-      - run: python3 bench/speech/measure.py ${{ matrix.part }} | tee ${{ matrix.part }}.md && cat ${{ matrix.part }}.md >> "$GITHUB_STEP_SUMMARY"
+      - run: python3 bench/speech/measure.py ${{ matrix.part }} | tee result.md && cat result.md >> "$GITHUB_STEP_SUMMARY"
         shell: bash
       - uses: actions/upload-artifact@v4
         with:
           name: speech-${{ matrix.part }}
-          path: ${{ matrix.part }}.md
+          path: result.md
