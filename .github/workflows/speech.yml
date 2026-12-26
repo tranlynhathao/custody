@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [muting wav2vec, muting whisper, names]
+        part: [synthetic]
     env:
       WHISPER: ${{ github.workspace }}/target/whisper/build/bin/whisper-cli
       MODELS: ${{ github.workspace }}/target/whisper/models
