@@ -87,6 +87,7 @@ jobs:
       - run: docker compose up --build --detach custody
       - run: timeout 120 sh -c 'until curl -sf http://127.0.0.1:8080/health; do sleep 2; done'
       - run: scripts/smoke.sh
+      - run: docker compose exec -T custody sh -c '"$CUSTODY_WHISPER" --help > /dev/null'
       - if: failure()
         run: docker compose logs
 
