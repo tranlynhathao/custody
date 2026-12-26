@@ -20,6 +20,8 @@ const [{ item, path, links }] = bundle.items;
 const footage = new Uint8Array(await (await load(path)).arrayBuffer());
 const [logKey, witness, camera, maker] = await Promise.all(["log.pub", "witness.pub", "camera.pub", "tpm-maker.pem"].map(async (p) => (await (await load(p)).text()).trim()));
 const tpmMakers = certificates(maker);
+// The newest signed link as the witness holds it, sent by the camera and not by the service.
+const heard = [await (await load("heard.link")).text()];
 
 const linkOf = (note) => JSON.parse(note.split("\n")[1]);
 // Every link but the last carries one second; the last, empty, closes the recording.
@@ -85,7 +87,7 @@ async function show(state) {
   const altered = structuredClone(bundle);
   altered.items[0].links = state.links;
   const data = joined(state.pieces);
-  const { findings } = await verify(altered, new Map([[item, data]]), { pinnedKey: logKey, witnesses: [witness], cameras: [camera], tpmMakers });
+  const { findings } = await verify(altered, new Map([[item, data]]), { pinnedKey: logKey, witnesses: [witness], cameras: [camera], tpmMakers, heard });
   const hashes = await pieceHashes(data, state.links);
   if (mine !== turn) return;
 
@@ -134,8 +136,9 @@ async function show(state) {
   $("camera-word").textContent = failed.length ? "Broken" : "Intact";
   $("camera-why").textContent = failed.length ? why : `${seconds} seconds, each signed and in order, and the file is second for second what the camera signed.`;
   // What the chip itself adds, when the recording holds.
-  $("camera-chip").replaceChildren(...findings.filter((f) => f.check === "recording.tpm" || f.check === "recording.clock")
-    .map((f) => make("li", { className: f.status }, make("b", { textContent: f.check === "recording.tpm" ? "Key" : "Clock" }), ` ${f.detail}`)));
+  const kinds = { "recording.tpm": "Key", "recording.clock": "Clock", "recording.heard": "Witness" };
+  $("camera-chip").replaceChildren(...findings.filter((f) => f.check in kinds)
+    .map((f) => make("li", { className: f.status }, make("b", { textContent: kinds[f.check] }), ` ${f.detail}`)));
 }
 
 const press = (chosen) => {

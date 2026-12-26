@@ -40,6 +40,10 @@ enum Command {
         /// one is checked against it. Repeat for several.
         #[arg(long)]
         tpm_ca: Vec<PathBuf>,
+        /// A signed link the camera sent elsewhere, as a witness serves it: the bundle must
+        /// have it. Repeat for several.
+        #[arg(long)]
+        heard: Vec<PathBuf>,
         /// A checkpoint saved earlier: the bundle's log must extend it.
         #[arg(long)]
         seen: Option<PathBuf>,
@@ -168,6 +172,7 @@ fn run(cli: Cli) -> Result<bool> {
             quorum,
             camera,
             tpm_ca,
+            heard,
             seen,
             save_checkpoint,
             json,
@@ -197,6 +202,10 @@ fn run(cli: Cli) -> Result<bool> {
                         .with_context(|| format!("{} is not a certificate", path.display()))?,
                 );
             }
+            let heard = heard
+                .iter()
+                .map(|p| fs::read_to_string(p).with_context(|| format!("read {}", p.display())))
+                .collect::<Result<Vec<_>>>()?;
             // Only files whose names passed the check of content/ are opened again.
             let mut pieces = BTreeMap::new();
             for (item, sizes) in piece_sizes(&bundle) {
@@ -217,6 +226,7 @@ fn run(cli: Cli) -> Result<bool> {
                     quorum,
                     cameras: &cameras,
                     tpm_makers: &tpm_makers,
+                    heard: &heard,
                     pieces: Some(&pieces),
                 },
             );

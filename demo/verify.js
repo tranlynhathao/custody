@@ -479,7 +479,7 @@ export async function contentRoot(data, chunkSize) {
 const fileRecord = (history) => history?.find(({ e }) => e.event.file)?.e.event.file;
 
 /** `files` is a Map from item id to the bytes found under content/. */
-export async function verify(bundle, files, { pinnedKey, seen, witnesses = [], quorum, cameras = [], tpmMakers = [] } = {}) {
+export async function verify(bundle, files, { pinnedKey, seen, witnesses = [], quorum, cameras = [], tpmMakers = [], heard = [] } = {}) {
   const findings = [];
   const add = (status, check, detail) => findings.push({ status, check, detail });
   const check = (ok, name, pass, fail) => add(ok ? "pass" : "fail", name, ok ? pass : fail);
@@ -701,6 +701,42 @@ export async function verify(bundle, files, { pinnedKey, seen, witnesses = [], q
     }
   }
   for (const { item, links = [] } of items) await checkRecording(item, links);
+  await checkHeard();
+
+  // A recording cut short before it reached the log looks like one the camera did not finish,
+  // unless someone else holds a link from beyond the cut.
+  async function checkHeard() {
+    const recorded = [];
+    for (const { item, links = [] } of items) {
+      const capture = histories.get(item)?.find(({ e }) => e.event.type === "received")?.e.event.capture;
+      if (!capture) continue;
+      try {
+        recorded.push({ item, links, camera: await parseCameraKey(capture.camera) });
+      } catch {
+        // Said by the camera check.
+      }
+    }
+    if (!heard.length) {
+      if (recorded.length) add("note", "recording.heard", "nothing the camera sent elsewhere is given: its newest seconds could be missing unseen");
+      return;
+    }
+    for (const note of heard) {
+      const signed = [];
+      for (const r of recorded) {
+        const link = await openLink(note, r.camera);
+        if (link) signed.push({ ...r, link });
+      }
+      if (!signed.length) {
+        add("fail", "recording.heard", "a link that was heard is signed by no camera of this bundle");
+        continue;
+      }
+      const { link } = signed[0];
+      const seconds = link.seq + (link.last ? 0 : 1);
+      const here = signed.find((r) => r.links[link.seq] === note);
+      if (here) add("pass", "recording.heard", `${here.item} has every second up to ${seconds}, the newest that was heard`);
+      else add("fail", "recording.heard", `the camera signed ${seconds} seconds of recording ${link.recording}, and this bundle does not have them as heard`);
+    }
+  }
 
   async function checkRecording(id, links) {
     const capture = histories.get(id)?.find(({ e }) => e.event.type === "received")?.e.event.capture;
