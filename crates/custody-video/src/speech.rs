@@ -10,8 +10,8 @@ use std::process::Stdio;
 
 /// How much is taken out before and after a chosen word, in seconds: the model's times are
 /// only so good. From the measurement in `bench/speech`.
-pub const PAD_BEFORE: f64 = 0.2;
-pub const PAD_AFTER: f64 = 0.2;
+pub const PAD_BEFORE: f64 = 0.3;
+pub const PAD_AFTER: f64 = 0.4;
 
 /// What the model is given: one channel at this rate.
 const HEARD: Audio = Audio {
@@ -58,7 +58,9 @@ impl Transcriber {
             .arg(&wave)
             .arg("-of")
             .arg(&said)
-            .args(["-l", "en", "-ojf", "-np", "-ng", "-t", &threads.to_string()])
+            .args(["-l", "en", "-np", "-ng", "-t", &threads.to_string()])
+            // One word in each segment: its times are closer than those of its tokens.
+            .args(["-ml", "1", "-sow", "-oj"])
             .stdout(Stdio::null());
         ffmpeg::confine(
             &mut command,
@@ -99,14 +101,8 @@ struct Said {
 
 #[derive(Deserialize)]
 struct Segment {
-    #[serde(default)]
-    tokens: Vec<Token>,
-}
-
-#[derive(Deserialize)]
-struct Token {
     text: String,
-    offsets: Option<Offsets>,
+    offsets: Offsets,
 }
 
 #[derive(Deserialize)]
@@ -115,39 +111,19 @@ struct Offsets {
     to: i64,
 }
 
-/// Words from whisper.cpp's full JSON: a token that begins with a space begins a word.
+/// Words from whisper.cpp's JSON when it is asked for one word in each segment.
 pub fn parse(json: &[u8]) -> Result<Vec<Word>> {
     // A token can hold part of a character, so the file need not be valid UTF-8 everywhere.
     let said: Said = serde_json::from_str(&String::from_utf8_lossy(json))
         .context("what was written out is not as expected")?;
-    let mut words: Vec<Word> = Vec::new();
-    for segment in said.transcription {
-        let mut open = false;
-        for token in segment.tokens {
-            // Markers such as `[_BEG_]` and `[_TT_50]` are no speech.
-            if token.text.starts_with("[_") {
-                continue;
-            }
-            let Some(at) = token.offsets else {
-                continue;
-            };
-            let (from, to) = (at.from as f64 / 1000.0, at.to as f64 / 1000.0);
-            match words.last_mut() {
-                Some(word) if open && !token.text.starts_with(' ') => {
-                    word.text.push_str(&token.text);
-                    word.to = word.to.max(to);
-                }
-                _ => words.push(Word {
-                    from,
-                    to,
-                    text: token.text.trim().to_string(),
-                }),
-            }
-            open = true;
-        }
-    }
-    words.retain(|w| w.text.chars().any(char::is_alphanumeric));
-    Ok(words)
+    let words = said.transcription.into_iter().map(|segment| Word {
+        from: segment.offsets.from as f64 / 1000.0,
+        to: segment.offsets.to as f64 / 1000.0,
+        text: segment.text.trim().to_string(),
+    });
+    Ok(words
+        .filter(|w| w.text.chars().any(char::is_alphanumeric))
+        .collect())
 }
 
 /// Why a stretch of words is suggested for taking out.
@@ -520,14 +496,12 @@ mod tests {
     }
 
     #[test]
-    fn words_are_put_together_from_tokens() {
-        let json = br#"{"transcription":[{"tokens":[
-            {"text":"[_BEG_]","offsets":{"from":0,"to":0}},
+    fn each_segment_is_a_word() {
+        let json = br#"{"transcription":[
             {"text":" Good","offsets":{"from":100,"to":420}},
-            {"text":" even","offsets":{"from":430,"to":600}},
-            {"text":"ing","offsets":{"from":600,"to":800}},
-            {"text":".","offsets":{"from":800,"to":810}},
-            {"text":" ,","offsets":{"from":900,"to":910}}]}]}"#;
+            {"text":" evening.","offsets":{"from":430,"to":810}},
+            {"text":" ,","offsets":{"from":900,"to":910}},
+            {"text":"","offsets":{"from":910,"to":910}}]}"#;
         let words = parse(json).unwrap();
         let text: Vec<&str> = words.iter().map(|w| &*w.text).collect();
         assert_eq!(text, ["Good", "evening."]);
