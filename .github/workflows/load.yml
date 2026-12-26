@@ -4,7 +4,7 @@ name: load
 
 on:
   push:
-    branches: [load-test]
+    branches: [load-test, load-before]
   workflow_dispatch:
 
 permissions:
