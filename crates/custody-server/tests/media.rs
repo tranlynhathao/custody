@@ -190,7 +190,8 @@ async fn what_is_said_is_written_out_with_suggestions_and_reading_it_is_recorded
     let temporary = std::env::temp_dir().join(custody_server::new_id());
     std::fs::create_dir_all(&temporary).unwrap();
     let (voice, video) = (temporary.join("voice.wav"), temporary.join("call.mp4"));
-    let spoken = "Hello. My name is Dana. Please call me back at five five five, zero one three four.";
+    let spoken =
+        "Hello. My name is Dana. Please call me back at five five five, zero one three four.";
     let status = std::process::Command::new("espeak-ng")
         .args(["-s", "140", "-w"])
         .arg(&voice)
