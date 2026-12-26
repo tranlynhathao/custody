@@ -11,9 +11,6 @@ on:
 permissions:
   contents: read
 
-env:
-  WHISPER_VERSION: v1.9.6
-
 jobs:
   measure:
     runs-on: ubuntu-latest
@@ -30,7 +27,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
-      - run: scripts/whisper.sh target/whisper "$WHISPER_VERSION" base.en small.en
+      - run: scripts/whisper.sh target/whisper base.en small.en
       - run: cargo build --release --locked -p custody-video --example speech
       - if: matrix.part == 'muting wav2vec'
         run: pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu && pip install transformers==4.57.3
