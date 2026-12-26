@@ -174,3 +174,75 @@ async fn taking_sound_out_is_logged_and_named_on_the_copy() {
     let log = s.full_log().await;
     assert!(check(&log, &Default::default(), None).ok());
 }
+
+/// Needs whisper.cpp (`scripts/whisper.sh`, named by CUSTODY_WHISPER and CUSTODY_WHISPER_MODEL)
+/// and espeak-ng to speak.
+#[tokio::test]
+#[ignore = "needs Postgres"]
+async fn what_is_said_is_written_out_with_suggestions_and_reading_it_is_recorded() {
+    let named = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
+    let transcriber = custody_video::speech::Transcriber {
+        program: named("CUSTODY_WHISPER").into(),
+        model: named("CUSTODY_WHISPER_MODEL").into(),
+    };
+    let s = service_configured(|settings| settings.transcriber = Some(transcriber)).await;
+    s.case("c1").await;
+    let temporary = std::env::temp_dir().join(custody_server::new_id());
+    std::fs::create_dir_all(&temporary).unwrap();
+    let (voice, video) = (temporary.join("voice.wav"), temporary.join("call.mp4"));
+    let spoken = "Hello. My name is Dana. Please call me back at five five five, zero one three four.";
+    let status = std::process::Command::new("espeak-ng")
+        .args(["-s", "140", "-w"])
+        .arg(&voice)
+        .arg(spoken)
+        .status()
+        .expect("espeak-ng is installed");
+    assert!(status.success());
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-loglevel", "error", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=320x240:rate=10:duration=8")
+        .arg("-i")
+        .arg(&voice)
+        .args(["-c:a", "aac", "-pix_fmt", "yuv420p", "-y"])
+        .arg(&video)
+        .status()
+        .expect("ffmpeg is installed");
+    assert!(status.success());
+    let id = s.upload("c1", &std::fs::read(video).unwrap()).await;
+
+    let path = format!("/api/items/{id}/transcript");
+    let empty = s.call("GET", &path, "vic", None).await.json();
+    assert_eq!(empty["available"], true);
+    assert!(empty["words"].is_null());
+    // A viewer may read what is written out but not ask for it.
+    let refused = s.call("POST", &path, "vic", None).await.status;
+    assert_eq!(refused, StatusCode::FORBIDDEN);
+    let asked = s.call("POST", &path, "olga", None).await.status;
+    assert_eq!(asked, StatusCode::ACCEPTED);
+    let done = job(&s, &id, "transcribe").await;
+    assert_eq!(done["status"], "done", "{done}");
+
+    let said = s.call("GET", &path, "vic", None).await.json();
+    let words = said["words"].as_array().unwrap();
+    assert!(words.len() >= 8, "{said}");
+    assert!(words.iter().all(|w| w["from"].as_f64() <= w["to"].as_f64()));
+    let suggested: Vec<&str> = said["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["why"].as_str())
+        .collect();
+    assert!(
+        suggested.iter().any(|w| *w == "phone" || *w == "number"),
+        "{said}"
+    );
+
+    // Reading the words is reading the evidence: it is in the log, and only when there were any.
+    let log = s.full_log().await;
+    let reads = log
+        .entries
+        .iter()
+        .filter(|e| e.data.contains(r#""what":"transcript""#))
+        .count();
+    assert_eq!(reads, 1);
+}

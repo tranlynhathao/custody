@@ -79,6 +79,15 @@ pub async fn service_with(witnesses: Vec<(String, String)>) -> Service {
 
 /// As [`service_with`], with exports needing this many of the witnesses.
 pub async fn service_needing(witnesses: Vec<(String, String)>, quorum: Option<usize>) -> Service {
+    service_configured(|settings| {
+        settings.witnesses = witnesses;
+        settings.witness_quorum = quorum;
+    })
+    .await
+}
+
+/// A service on a fresh database, with its settings changed by `change`.
+pub async fn service_configured(change: impl FnOnce(&mut Config)) -> Service {
     let base = std::env::var("CUSTODY_TEST_DATABASE_URL")
         .expect("set CUSTODY_TEST_DATABASE_URL to run the service tests");
     let name = format!("custody_test_{}", custody_server::new_id());
@@ -92,8 +101,7 @@ pub async fn service_needing(witnesses: Vec<(String, String)>, quorum: Option<us
     let store = Arc::new(InMemory::new());
     let anchor = std::env::temp_dir().join(format!("{name}.checkpoint"));
     let mut settings = config(&database_url, store.clone(), anchor.clone());
-    settings.witnesses = witnesses;
-    settings.witness_quorum = quorum;
+    change(&mut settings);
     let app = App::new(settings).await.unwrap();
     let sql = connect(&database_url).await;
     Service {
