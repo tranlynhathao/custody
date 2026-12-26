@@ -578,7 +578,7 @@ async fn only_a_tpm_of_a_trusted_maker_that_holds_the_key_is_let_in() {
     let refused = enrol(&world, &other, &world.data.join("x.key"));
     let why = String::from_utf8_lossy(&refused.stderr);
     assert!(
-        !refused.status.success() && why.contains("not signed by a maker"),
+        !refused.status.success() && why.contains("not signed by a trusted maker"),
         "{why}"
     );
 

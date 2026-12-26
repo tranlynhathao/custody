@@ -103,8 +103,8 @@ for (const [quorum, expected] of [[1, []], [2, ["checkpoint.witnessed"]]]) {
 const cameraKey = read("sample-camera/camera.pub").trim();
 const cameraLogKey = read("sample-camera/log.pub").trim();
 const cameraWitness = read("sample-camera/witness.pub").trim();
-const makerFile = join(demo, "sample-camera/tpm-maker.pem");
-const otherMaker = join(demo, "../crates/custody-core/tests/data/other.pem");
+const makerFile = join(here, "sample-camera/tpm-maker.pem");
+const otherMaker = join(here, "../crates/custody-core/tests/data/other.pem");
 const linksOf = (b) => b.items[0].links;
 const recordings = {
   untouched: () => {},
