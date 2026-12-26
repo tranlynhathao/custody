@@ -88,6 +88,7 @@ wait_for "$item" preview
 id=$(json "$sam" -d "{\"items\":[\"$item\"],\"recipient\":\"District court, registry\"}" \
   "$url/api/cases/2026-0412/exports" | jq -r .export_id)
 mkdir -p "$work/camera" demo/sample-camera/content
+rm -f demo/sample-camera/content/*
 as "$sam" "$url/api/exports/$id/bundle.tar" | tar -x -C "$work/camera"
 cp "$work/camera/bundle.json" demo/sample-camera/
 cp "$work/camera/content/$item" demo/sample-camera/content/

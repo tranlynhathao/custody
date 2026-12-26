@@ -7,9 +7,12 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+aes = "0.8"
 base64.workspace = true
+cfb-mode = "0.8"
 ed25519-dalek.workspace = true
 hex.workspace = true
+hmac = "0.12"
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 # Public keys only: checking a certificate and, in the service, sealing a secret to a TPM.
 rsa = { version = "0.9", default-features = false, features = ["std", "sha2"] }

@@ -157,6 +157,18 @@ impl WitnessKey {
         encode_key(&self.name, COSIGNATURE, &self.key)
     }
 
+    /// The text of a statement of the witness's own, apart from its cosignatures.
+    pub fn open_statement<'a>(&self, note: &'a str) -> Result<&'a str, NoteError> {
+        let (text, signatures) = split(note)?;
+        let id = key_id(&self.name, COSIGNATURE, &self.key.to_bytes());
+        let data = signature_of(signatures, &self.name, id)?;
+        let sig = Signature::from_slice(&data).map_err(|_| NoteError::BadSignature)?;
+        self.key
+            .verify_strict(text.as_bytes(), &sig)
+            .map_err(|_| NoteError::BadSignature)?;
+        Ok(text)
+    }
+
     /// The time, in seconds since 1970, at which this witness says it cosigned the note.
     pub fn verify(&self, note: &str) -> Result<u64, NoteError> {
         let (text, signatures) = split(note)?;
@@ -194,6 +206,26 @@ impl Cosigner {
             name: self.name.clone(),
             key: self.key.verifying_key(),
         }
+    }
+
+    /// Signs a statement of the witness's own. Its first line names what kind it is, and is
+    /// never that of a cosignature.
+    pub fn state(&self, text: &str) -> Result<String, NoteError> {
+        if !text.ends_with('\n') || text.contains("\n\n") || text.starts_with("cosignature/") {
+            return Err(NoteError::Note);
+        }
+        let id = key_id(
+            &self.name,
+            COSIGNATURE,
+            &self.key.verifying_key().to_bytes(),
+        );
+        let mut data = id.to_vec();
+        data.extend_from_slice(&self.key.sign(text.as_bytes()).to_bytes());
+        Ok(format!(
+            "{text}\n{SIG_PREFIX}{} {}\n",
+            self.name,
+            B64.encode(data)
+        ))
     }
 
     /// The signature line to put under the checkpoint note.

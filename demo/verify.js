@@ -157,7 +157,8 @@ const EVENTS = {
 // What a camera signed goes with a file that was received, and with nothing else.
 const CAPTURE = { camera: str, head: str, seconds: uint, closed: (v) => typeof v === "boolean" };
 const READING = { time_ms: uint, clock: uint, resets: uint };
-const TPM = { ek_certificate: str, attestation_key: str, camera_key: str, certify: str, signature: str, before: READING };
+const strings = (v) => Array.isArray(v) && v.every(str);
+const TPM = { ek_certificate: str, attestation_key: str, camera_key: str, certify: str, signature: str, witnessed: strings, before: READING };
 const captureShape = (c) => (c && "tpm" in c ? { ...CAPTURE, tpm: TPM } : CAPTURE);
 const eventShape = (e) => ({ type: str, ...EVENTS[e.type], ...(e.type === "received" && "capture" in e ? { capture: captureShape(e.capture) } : {}) });
 const ENTRY = {
@@ -205,7 +206,7 @@ export async function parseCameraKey(encoded) {
   if (!name || /\s/.test(name) || point.length !== 65 || !same(data.slice(0, TPM_TYPE.length), TPM_TYPE) || id !== hex(hash.slice(0, 4))) {
     throw new Error("malformed verifier key");
   }
-  return { tpm: true, name, point, id: hash.slice(0, 4), key: await p256(point) };
+  return { tpm: true, name, point, encoded: encoded.trim(), id: hash.slice(0, 4), key: await p256(point) };
 }
 
 /** Reads the fields a TPM writes; every method throws past the end. */
@@ -320,13 +321,15 @@ function apart([then, a], [now, b]) {
     ? `the camera's clock moved ${Math.trunc(wall / 1000)} s while its TPM counted ${Math.trunc(chip / 1000)} s` : null;
 }
 
-/** Whether a reading shows the camera's clock turned back since an earlier one. */
-function turnedBack(earlier, now) {
-  if (now.clock < earlier.clock) return null;
+/** What a reading says against an earlier one: kept, turned back, or (the TPM's clock being
+ * behind, after a loss of power or a clearing) not to be compared. */
+function since(earlier, now) {
+  if (now.clock < earlier.clock) return { unknown: true };
   const passed = now.clock - earlier.clock;
   const atLeast = earlier.time_ms + passed - Math.floor(passed / 100) * 15;
   return now.time_ms + SLACK_MS < atLeast
-    ? `the camera's clock was turned back by at least ${Math.floor((atLeast - now.time_ms) / 1000)} s since the service last saw it` : null;
+    ? { back: `the camera's clock was turned back by at least ${Math.floor((atLeast - now.time_ms) / 1000)} s since the service last saw it` }
+    : { kept: true };
 }
 
 // ---- The maker's certificate ----
@@ -374,6 +377,28 @@ async function signedBy(certificate, issuer) {
   } catch {
     return false;
   }
+}
+
+/** The name of the first of these witnesses that signed that it tried this camera's chip. */
+async function vouched(statements, witnesses, encoded, certificate) {
+  const expected = `custody-chip/v1\n${encoded}\n${hex(await sha256(certificate))}\n`;
+  for (const key of witnesses) {
+    let witness;
+    try {
+      witness = await parseKey(key, WITNESS);
+    } catch {
+      continue;
+    }
+    for (const statement of statements) {
+      try {
+        const { signed, data } = await signatureOf(statement, witness, WITNESS);
+        if (signed === expected && (await crypto.subtle.verify("Ed25519", witness.key, data, text.encode(signed)))) return witness.name;
+      } catch {
+        // Not this witness's.
+      }
+    }
+  }
+  return null;
 }
 
 /** The endorsement certificate, if the evidence shows that `camera` cannot leave its TPM. */
@@ -696,12 +721,13 @@ export async function verify(bundle, files, { pinnedKey, seen, witnesses = [], q
     if (camera.tpm) {
       const certificate = capture.tpm ? await certifiedBy(capture.tpm, camera) : null;
       if (!certificate) add("fail", "recording.tpm", "nothing shows that the camera's key is in a TPM");
-      else if (!tpmMakers.length) add("note", "recording.tpm", "certified by an attestation key: give the TPM maker's certificate to check the chip");
       else {
-        let trusted = false;
+        let trusted = !tpmMakers.length;
         for (const maker of tpmMakers) trusted ||= await signedBy(certificate, maker);
-        check(trusted, "recording.tpm", "a key that cannot leave its TPM, and the TPM is from a maker you name",
-          "the TPM's certificate is not signed by a maker you name");
+        const witness = trusted && (await vouched(capture.tpm.witnessed, witnesses, camera.encoded, certificate));
+        if (!trusted) add("fail", "recording.tpm", "the TPM's certificate is not signed by a maker you name");
+        else if (witness) add("pass", "recording.tpm", `a key that cannot leave its TPM: ${witness} tried the chip itself`);
+        else add("note", "recording.tpm", "certified as held in a TPM, but that the service tried the chip is its own word: no witness you name did");
       }
     }
     const chain = { recording: "", hashes: [], bytes: 0, closed: false, head: "", first: null, newest: null, wrong: null, unsafe: false };
@@ -715,10 +741,12 @@ export async function verify(bundle, files, { pinnedKey, seen, witnesses = [], q
     }
     add("pass", "recording.chain", `${seconds} seconds, each signed and in order`);
     if (camera.tpm && chain.first) {
-      const wrong = chain.wrong ?? (capture.tpm ? turnedBack(capture.tpm.before, chain.first) : null);
+      const before = capture.tpm ? since(capture.tpm.before, chain.first) : {};
+      const wrong = chain.wrong ?? before.back;
       if (wrong) add("fail", "recording.clock", wrong);
       else if (chain.unsafe) add("note", "recording.clock", "the TPM had lost power without warning: its clock cannot vouch for the time");
-      else add("pass", "recording.clock", "the camera's clock kept with its TPM's");
+      else if (before.kept) add("pass", "recording.clock", "the camera's clock kept with its TPM's");
+      else add("note", "recording.clock", "the TPM's clock is behind what was last seen of it: the time cannot be checked");
     }
     if (!chain.closed) add("note", "recording.closed", `the camera never closed it: ${seconds} seconds are proven, what followed is unknown`);
     const data = files.get(id);

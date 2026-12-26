@@ -9,6 +9,7 @@ use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use clap::{Parser, Subcommand};
 use custody_core::camera::{sha256_hex, CameraKey, Chain, Link};
+use custody_core::enrol::{Answer, Ask, Challenge};
 use custody_core::note::NoteSigner;
 use reqwest::blocking::Client;
 use std::fs;
@@ -69,6 +70,10 @@ enum Do {
     Enrol {
         #[command(flatten)]
         service: Service,
+        /// A witness that should try the chip too, so that nobody need take the service's word
+        /// for it.
+        #[arg(long)]
+        witness: Option<String>,
         /// How tpm2-tools reaches the TPM.
         #[arg(long, default_value = "device:/dev/tpmrm0")]
         tpm: String,
@@ -122,10 +127,11 @@ fn main() -> Result<()> {
         Do::Keygen { name, key } => keygen(&name, &key),
         Do::Enrol {
             service,
+            witness,
             tpm,
             name,
             key,
-        } => enrol(&service, &tpm, &name, &key),
+        } => enrol(&service, witness.as_deref(), &tpm, &name, &key),
         Do::Record {
             service,
             key,
@@ -173,60 +179,79 @@ fn keygen(name: &str, path: &Path) -> Result<()> {
 }
 
 #[derive(serde::Deserialize)]
-struct Challenge {
-    id: String,
-    credential: String,
+struct Enrolled {
+    camera: String,
 }
 
 #[derive(serde::Deserialize)]
-struct Enrolled {
-    camera: String,
+struct Vouched {
+    statement: String,
 }
 
 fn answered<T: serde::de::DeserializeOwned>(response: reqwest::blocking::Response) -> Result<T> {
     let status = response.status();
     if !status.is_success() {
-        bail!("the service refused: {status} {}", response.text()?);
+        bail!("refused: {status} {}", response.text()?);
     }
     Ok(response.json()?)
 }
 
-fn enrol(service: &Service, tcti: &str, name: &str, key: &Path) -> Result<()> {
-    let tpm = tpm::Tpm::open(tcti)?;
-    let certificate = tpm.endorsement()?;
-    let attestation = tpm.attestation()?;
-    let camera = tpm.camera()?;
-    let server = service.server.trim_end_matches('/');
-    let client = Client::builder().timeout(Duration::from_secs(30)).build()?;
-    let challenge: Challenge = answered(
-        client
-            .post(format!("{server}/api/cameras/challenge"))
-            .bearer_auth(&service.token)
-            .json(&serde_json::json!({
-                "name": name,
-                "ek_certificate": B64.encode(certificate),
-                "attestation_key": B64.encode(attestation),
-            }))
-            .send()?,
-    )?;
+/// The conversation that shows a chip, held with whoever `post` reaches.
+fn convince<T: serde::de::DeserializeOwned>(
+    tpm: &tpm::Tpm,
+    ask: &Ask,
+    witnessed: Vec<String>,
+    post: impl Fn(&str, &serde_json::Value) -> Result<reqwest::blocking::Response>,
+) -> Result<T> {
+    let challenge: Challenge = answered(post("/challenge", &serde_json::to_value(ask)?)?)?;
     let secret = tpm.activate(&B64.decode(&challenge.credential)?)?;
     let (certify, signature) = tpm.certify()?;
     let (time, time_signature) = tpm.time(challenge.id.as_bytes())?;
-    let enrolled: Enrolled = answered(
-        client
-            .post(format!("{server}/api/cameras"))
-            .bearer_auth(&service.token)
-            .json(&serde_json::json!({
-                "id": challenge.id,
-                "secret": B64.encode(secret),
-                "camera_key": B64.encode(camera),
-                "certify": B64.encode(certify),
-                "signature": B64.encode(signature),
-                "time": B64.encode(time),
-                "time_signature": B64.encode(time_signature),
-            }))
-            .send()?,
-    )?;
+    let answer = Answer {
+        id: challenge.id,
+        secret: B64.encode(secret),
+        camera_key: B64.encode(tpm.camera()?),
+        certify: B64.encode(certify),
+        signature: B64.encode(signature),
+        time: B64.encode(time),
+        time_signature: B64.encode(time_signature),
+        witnessed,
+    };
+    answered(post("", &serde_json::to_value(answer)?)?)
+}
+
+fn enrol(
+    service: &Service,
+    witness: Option<&str>,
+    tcti: &str,
+    name: &str,
+    key: &Path,
+) -> Result<()> {
+    let tpm = tpm::Tpm::open(tcti)?;
+    let ask = Ask {
+        name: name.to_string(),
+        ek_certificate: B64.encode(tpm.endorsement()?),
+        attestation_key: B64.encode(tpm.attestation()?),
+    };
+    tpm.camera()?;
+    let client = Client::builder().timeout(Duration::from_secs(30)).build()?;
+    let mut witnessed = Vec::new();
+    if let Some(witness) = witness {
+        let at = format!("{}/cameras", witness.trim_end_matches('/'));
+        let vouched: Vouched = convince(&tpm, &ask, Vec::new(), |path, body| {
+            Ok(client.post(format!("{at}{path}")).json(body).send()?)
+        })
+        .context("the witness")?;
+        witnessed.push(vouched.statement);
+    }
+    let at = format!("{}/api/cameras", service.server.trim_end_matches('/'));
+    let enrolled: Enrolled = convince(&tpm, &ask, witnessed, |path, body| {
+        let request = client
+            .post(format!("{at}{path}"))
+            .bearer_auth(&service.token);
+        Ok(request.json(body).send()?)
+    })
+    .context("the service")?;
     tpm::write_key_file(key, tcti, &enrolled.camera)?;
     println!("{}", enrolled.camera);
     Ok(())

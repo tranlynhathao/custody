@@ -47,6 +47,8 @@ struct World {
     camera: String,
     /// The TPM maker the service trusts.
     tpm_maker: Option<PathBuf>,
+    /// `URL KEY` of a witness for the service's log.
+    witness: Option<String>,
 }
 
 impl World {
@@ -77,6 +79,7 @@ impl World {
             camera_key,
             camera,
             tpm_maker: None,
+            witness: None,
         };
         let server = world.serve().await;
         let sam = world.token("sam", Some("supervisor"));
@@ -103,11 +106,14 @@ impl World {
 
     async fn serve(&self) -> Running {
         let mut serve = Command::new(SERVER);
+        serve.args(["serve", "--listen", &format!("127.0.0.1:{}", self.port)]);
         if let Some(maker) = &self.tpm_maker {
             serve.arg("--tpm-ca").arg(maker);
         }
+        if let Some(witness) = &self.witness {
+            serve.args(["--witness", witness]);
+        }
         let process = serve
-            .args(["serve", "--listen", &format!("127.0.0.1:{}", self.port)])
             .args(["--database-url", &self.database_url, "--store"])
             .arg(self.data.join("store"))
             .arg("--data")
@@ -398,14 +404,27 @@ impl Drop for Swtpm {
 }
 
 fn enrol(world: &World, tpm: &Swtpm, key: &Path) -> std::process::Output {
-    recorder()
-        .args([
-            "enrol",
-            "--name",
-            "camera.example/unit9",
-            "--tpm",
-            &tpm.tcti,
-        ])
+    enrol_with(world, tpm, key, None)
+}
+
+fn enrol_with(
+    world: &World,
+    tpm: &Swtpm,
+    key: &Path,
+    witness: Option<&str>,
+) -> std::process::Output {
+    let mut command = recorder();
+    command.args([
+        "enrol",
+        "--name",
+        "camera.example/unit9",
+        "--tpm",
+        &tpm.tcti,
+    ]);
+    if let Some(witness) = witness {
+        command.args(["--witness", witness]);
+    }
+    command
         .args(["--server", &world.url("")])
         .args(["--token", &world.token("sam", Some("supervisor")), "--key"])
         .arg(key)
@@ -413,12 +432,31 @@ fn enrol(world: &World, tpm: &Swtpm, key: &Path) -> std::process::Output {
         .unwrap()
 }
 
-/// What `custody verify` says with the TPM maker's certificate at hand.
+/// A witness that cosigns this service's log and tries the chips of this maker: its address
+/// and its key.
+async fn chip_witness(world: &World, maker: &Path) -> (String, String) {
+    let signer = custody_core::note::Cosigner::new("witness.example/w1", [8; 32]).unwrap();
+    let key = signer.verifier().encode();
+    let log = std::fs::read_to_string(world.data.join("log.pub")).unwrap();
+    let log = custody_core::note::VerifierKey::parse(&log).unwrap();
+    let makers = custody_core::tpm::certificates(&std::fs::read(maker).unwrap()).unwrap();
+    let witness = custody_witness::Witness::new(signer, vec![log], world.data.join("witness"))
+        .unwrap()
+        .with_tpm_makers(makers);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let router = custody_witness::router(std::sync::Arc::new(witness));
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (url, key)
+}
+
+/// What `custody verify` says with the TPM maker's certificate at hand, and these witnesses.
 fn check_chip(
     world: &World,
     bundle: &Bundle,
     files: &BTreeMap<String, Vec<u8>>,
     maker: &Path,
+    witnesses: &[String],
 ) -> Report {
     let log = std::fs::read_to_string(world.data.join("log.pub")).unwrap();
     let makers = custody_core::tpm::certificates(&std::fs::read(maker).unwrap()).unwrap();
@@ -438,6 +476,7 @@ fn check_chip(
         pinned_key: Some(&log),
         tpm_makers: &makers,
         pieces: Some(&pieces),
+        witnesses,
         ..Default::default()
     };
     custody_core::bundle::verify(bundle, &contents, &options)
@@ -456,9 +495,12 @@ async fn a_camera_with_its_key_in_a_tpm_is_certified_and_its_clock_watched() {
     let mut world = World::new().await;
     let tpm = Swtpm::start(world.data.join("tpm"));
     world.tpm_maker = Some(tpm.maker());
+    let (witness, witness_key) = chip_witness(&world, &tpm.maker()).await;
+    world.witness = Some(format!("{witness} {witness_key}"));
+    let witnesses = [witness_key];
     let _server = world.serve().await;
     let key = world.data.join("unit9.key");
-    let made = enrol(&world, &tpm, &key);
+    let made = enrol_with(&world, &tpm, &key, Some(&witness));
     assert!(
         made.status.success(),
         "{}",
@@ -476,7 +518,7 @@ async fn a_camera_with_its_key_in_a_tpm_is_certified_and_its_clock_watched() {
         String::from_utf8_lossy(&out.stderr)
     );
     let (bundle, files) = world.export(&item_in(&out.stdout)).await;
-    let report = check_chip(&world, &bundle, &files, &tpm.maker());
+    let report = check_chip(&world, &bundle, &files, &tpm.maker(), &witnesses);
     assert!(report.ok(), "{:?}", report.findings);
     for check in [
         "recording.chain",
@@ -494,7 +536,7 @@ async fn a_camera_with_its_key_in_a_tpm_is_certified_and_its_clock_watched() {
     );
     // Another maker's certificate does not fit this TPM.
     let other = Swtpm::start(world.data.join("other-tpm"));
-    let wrong = check_chip(&world, &bundle, &files, &other.maker());
+    let wrong = check_chip(&world, &bundle, &files, &other.maker(), &witnesses);
     assert_eq!(status(&wrong, "recording.tpm"), Status::Fail);
 
     // The camera's clock is turned back a day, and it records again.
@@ -513,7 +555,7 @@ async fn a_camera_with_its_key_in_a_tpm_is_certified_and_its_clock_watched() {
         String::from_utf8_lossy(&out.stderr)
     );
     let (bundle, files) = world.export(&item_in(&out.stdout)).await;
-    let report = check_chip(&world, &bundle, &files, &tpm.maker());
+    let report = check_chip(&world, &bundle, &files, &tpm.maker(), &witnesses);
     assert_eq!(
         status(&report, "recording.clock"),
         Status::Fail,

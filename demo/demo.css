@@ -94,6 +94,15 @@ textarea { width: 100%; margin-top: .4rem; font: .75rem/1.5 var(--mono); color: 
 .camera h2 { border-top: 3px double var(--rule); padding-top: 1.2rem; }
 .camera p { max-width: 46rem; color: var(--faint); margin: .4rem 0 .9rem; }
 .camera p.fine { margin-bottom: 0; }
+/* What the chip adds: one line each, marked by how it was found. */
+.chip { list-style: none; margin: .7rem 0 0; padding: 0; max-width: 56rem; font-size: .9rem; }
+.chip:empty { display: none; }
+.chip li { padding-left: 1.4rem; position: relative; margin-top: .25rem; color: var(--faint); }
+.chip li b { color: var(--ink); margin-right: .25rem; }
+.chip li::before { content: "✓"; position: absolute; left: 0; font-weight: 700; color: var(--ink); }
+.chip li.note::before { content: "·"; }
+.chip li.fail::before { content: "✗"; }
+.chip li.fail b { text-decoration: underline; }
 #seconds { list-style: none; margin: 0 0 1rem; padding: 0; display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); row-gap: .6rem; }
 #seconds li { position: relative; padding-inline: .3rem; }
 /* The link to the second before. */

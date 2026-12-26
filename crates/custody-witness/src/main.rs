@@ -22,6 +22,10 @@ struct Cli {
     /// Verifier key of a log to witness (the key or a file with it). Repeat for several.
     #[arg(long = "log", env = "WITNESS_LOG", required = true)]
     logs: Vec<String>,
+    /// The certificate of a TPM maker (PEM or DER): the chips of its cameras can be tried.
+    /// Repeat for several.
+    #[arg(long = "tpm-ca", env = "WITNESS_TPM_CA")]
+    tpm_makers: Vec<PathBuf>,
     /// Also write the witness's public key to this file.
     #[arg(long, env = "WITNESS_PUBLISH")]
     publish: Option<PathBuf>,
@@ -60,7 +64,15 @@ async fn main() -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
     let signer = Cosigner::new(&args.name, seed(&args.data.join("witness.key"))?)?;
-    let witness = Witness::new(signer, logs, args.data.join("state"))?;
+    let mut makers = Vec::new();
+    for path in &args.tpm_makers {
+        let file = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        makers.extend(
+            custody_core::tpm::certificates(&file)
+                .with_context(|| format!("{} is not a certificate", path.display()))?,
+        );
+    }
+    let witness = Witness::new(signer, logs, args.data.join("state"))?.with_tpm_makers(makers);
     let key = witness.verifier().encode();
     std::fs::write(args.data.join("witness.pub"), &key)?;
     if let Some(path) = &args.publish {

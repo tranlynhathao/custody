@@ -1,7 +1,8 @@
 //! A bundle is everything needed to check some items without the service.
 
-use crate::camera::{turned_back, CameraKey, Chain};
+use crate::camera::{since, CameraKey, Chain, Since};
 use crate::content::ContentDigest;
+use crate::enrol;
 use crate::entry::{Entry, Event, FileRecord, TpmEvidence};
 use crate::merkle::{leaf_hash, verify_consistency, verify_inclusion, Hash, Tree};
 use crate::note::{Checkpoint, VerifierKey, WitnessKey};
@@ -279,8 +280,8 @@ fn check_recordings(
                 format!("signed by {}, which is none of your cameras", camera.name()),
             );
         }
-        if let CameraKey::Tpm { point, .. } = &camera {
-            check_chip(capture.tpm.as_deref(), point, options.tpm_makers, report);
+        if let CameraKey::Tpm { .. } = &camera {
+            check_chip(capture.tpm.as_deref(), &camera, options, report);
         }
         let mut chain = Chain::default();
         let mut hashes = Vec::new();
@@ -319,25 +320,25 @@ fn check_recordings(
             format!("{} seconds, each signed and in order", chain.seconds()),
         );
         if let (CameraKey::Tpm { .. }, Some(first)) = (&camera, chain.first) {
-            let wrong = chain.disagrees.clone().or_else(|| {
-                capture
-                    .tpm
-                    .as_ref()
-                    .and_then(|t| turned_back(t.before, first))
-            });
-            match wrong {
-                Some(why) => report.add(Status::Fail, "recording.clock", why),
-                None if chain.unsafe_clock => report.add(
+            let before = capture.tpm.as_ref().map(|t| since(t.before, first));
+            let (status, detail) = match (&chain.disagrees, before) {
+                (Some(why), _) => (Status::Fail, why.clone()),
+                (None, Some(Since::TurnedBack(why))) => (Status::Fail, why),
+                _ if chain.unsafe_clock => (
                     Status::Note,
-                    "recording.clock",
-                    "the TPM had lost power without warning: its clock cannot vouch for the time",
+                    "the TPM had lost power without warning: its clock cannot vouch for the time"
+                        .into(),
                 ),
-                None => report.add(
-                    Status::Pass,
-                    "recording.clock",
-                    "the camera's clock kept with its TPM's",
+                (None, Some(Since::Kept)) => {
+                    (Status::Pass, "the camera's clock kept with its TPM's".into())
+                }
+                _ => (
+                    Status::Note,
+                    "the TPM's clock is behind what was last seen of it: the time cannot be checked"
+                        .into(),
                 ),
-            }
+            };
+            report.add(status, "recording.clock", detail);
         }
         if !chain.closed {
             report.add(
@@ -362,16 +363,20 @@ fn check_recordings(
     }
 }
 
-/// What shows that a camera's key is in a TPM: the attestation key certified it, and the TPM
-/// that holds them has a certificate from its maker. That the two keys are in the TPM of that
-/// certificate, only the service could try, when it let the camera in.
+/// What shows that a camera's key is in a TPM. The attestation key certified it, and the TPM's
+/// maker certified the TPM; both can be checked again here. That the two keys are in that one
+/// TPM was a conversation with the chip, so it takes someone's word: a witness's, if one of the
+/// witnesses the reader names held that conversation itself.
 fn check_chip(
     evidence: Option<&TpmEvidence>,
-    camera: &[u8; 65],
-    makers: &[Vec<u8>],
+    camera: &CameraKey,
+    options: &Options,
     report: &mut Report,
 ) {
     let certified = evidence.and_then(|e| {
+        let CameraKey::Tpm { point, .. } = camera else {
+            return None;
+        };
         let [certificate, attestation, key, certify, signature] = [
             &e.ek_certificate,
             &e.attestation_key,
@@ -386,15 +391,15 @@ fn check_chip(
         let statement = tpm::Attest::parse(&certify)?;
         let sound = attester.stays_in_its_tpm()
             && held.stays_in_its_tpm()
-            && held.point == *camera
+            && held.point == *point
             && statement.attested
                 == tpm::Attested::Certify {
                     name: tpm::name(&key),
                 }
             && tpm::signed(&attester.point, &certify, &signature?);
-        sound.then_some(certificate?)
+        sound.then_some((certificate?, &e.witnessed))
     });
-    let Some(certificate) = certified else {
+    let Some((certificate, witnessed)) = certified else {
         report.add(
             Status::Fail,
             "recording.tpm",
@@ -402,19 +407,31 @@ fn check_chip(
         );
         return;
     };
-    if makers.is_empty() {
+    let makers = options.tpm_makers;
+    if !makers.is_empty() && !makers.iter().any(|ca| tpm::signed_by(&certificate, ca)) {
         report.add(
-            Status::Note,
+            Status::Fail,
             "recording.tpm",
-            "certified by an attestation key: give the TPM maker's certificate to check the chip",
-        );
-    } else {
-        report.check(
-            makers.iter().any(|ca| tpm::signed_by(&certificate, ca)),
-            "recording.tpm",
-            "a key that cannot leave its TPM, and the TPM is from a maker you name",
             "the TPM's certificate is not signed by a maker you name",
         );
+        return;
+    }
+    let witnesses: Vec<WitnessKey> = options
+        .witnesses
+        .iter()
+        .filter_map(|k| WitnessKey::parse(k).ok())
+        .collect();
+    match enrol::vouched(witnessed, &witnesses, camera, &certificate) {
+        Some(witness) => report.add(
+            Status::Pass,
+            "recording.tpm",
+            format!("a key that cannot leave its TPM: {witness} tried the chip itself"),
+        ),
+        None => report.add(
+            Status::Note,
+            "recording.tpm",
+            "certified as held in a TPM, but that the service tried the chip is its own word: no witness you name did",
+        ),
     }
 }
 

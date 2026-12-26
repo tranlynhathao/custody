@@ -13,6 +13,8 @@ base64.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 custody-core.workspace = true
 hex.workspace = true
+rsa = { version = "0.9", default-features = false, features = ["getrandom"] }
+serde.workspace = true
 rand = "0.9"
 sha2.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }

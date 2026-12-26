@@ -59,6 +59,8 @@ pub struct TpmEvidence {
     /// signature.
     pub certify: String,
     pub signature: String,
+    /// Statements of witnesses that tried the chip when the camera was admitted.
+    pub witnessed: Vec<String>,
     /// The last readings of both clocks the service had before this recording.
     pub before: Reading,
 }

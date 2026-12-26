@@ -1,8 +1,8 @@
 //! The TPM structures, as a TPM wrote them: these bytes come from swtpm 0.10.1 and tpm2-tools
-//! 5.7 (`.github/workflows/probe.yml`). And the clock checks, with links signed by a key that
+//! 5.7 run on a GitHub runner. And the clock checks, with links signed by a key that
 //! stands in for a TPM.
 
-use custody_core::camera::{sha256_hex, tpm_note, turned_back, CameraKey, Chain, Link, Reading};
+use custody_core::camera::{sha256_hex, since, tpm_note, CameraKey, Chain, Link, Reading, Since};
 use custody_core::tpm::{
     certificates, name, signature, signed, signed_by, Attest, Attested, Public,
 };
@@ -209,16 +209,17 @@ fn a_clock_turned_back_between_recordings_is_noticed() {
     // An hour of running later, by the TPM.
     let hour = 3_600_000;
     assert_eq!(
-        turned_back(seen, at(seen.time_ms + hour, seen.clock + hour)),
-        None
+        since(seen, at(seen.time_ms + hour, seen.clock + hour)),
+        Since::Kept
     );
     // More may pass than the TPM counts: it was switched off.
     assert_eq!(
-        turned_back(seen, at(seen.time_ms + 24 * hour, seen.clock + hour)),
-        None
+        since(seen, at(seen.time_ms + 24 * hour, seen.clock + hour)),
+        Since::Kept
     );
-    let back = turned_back(seen, at(seen.time_ms - hour, seen.clock + hour));
-    assert!(back.unwrap().contains("turned back"));
-    // A TPM that lost power may count from earlier: the two cannot be compared.
-    assert_eq!(turned_back(seen, at(0, seen.clock - 1)), None);
+    let back = since(seen, at(seen.time_ms - hour, seen.clock + hour));
+    assert!(matches!(back, Since::TurnedBack(why) if why.contains("turned back")));
+    // A TPM that lost power may count from earlier: the two cannot be compared, and that is
+    // not the same as agreeing.
+    assert_eq!(since(seen, at(0, seen.clock - 1)), Since::Unknown);
 }

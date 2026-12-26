@@ -189,21 +189,31 @@ fn apart(before: (u64, Clock), after: (u64, Clock)) -> Option<String> {
     })
 }
 
-/// Whether the first reading of a recording shows the camera's clock turned back since an
-/// earlier one. `None` also where the two cannot be compared.
-pub fn turned_back(earlier: Reading, now: Reading) -> Option<String> {
+/// What the first reading of a recording says against an earlier one.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Since {
+    Kept,
+    TurnedBack(String),
+    /// The TPM's clock is behind the earlier reading: it lost power or was cleared, or this
+    /// recording is the older of the two.
+    Unknown,
+}
+
+/// Whether the camera's clock was turned back since an earlier reading.
+pub fn since(earlier: Reading, now: Reading) -> Since {
     if now.clock < earlier.clock {
-        return None;
+        return Since::Unknown;
     }
     // The TPM counts only while powered, so at least this much time has passed.
     let passed = now.clock - earlier.clock;
     let at_least = earlier.time_ms.saturating_add(passed - passed / 100 * 15);
-    (now.time_ms.saturating_add(SLACK_MS) < at_least).then(|| {
-        format!(
-            "the camera's clock was turned back by at least {} s since the service last saw it",
-            (at_least - now.time_ms) / 1000
-        )
-    })
+    if now.time_ms.saturating_add(SLACK_MS) >= at_least {
+        return Since::Kept;
+    }
+    Since::TurnedBack(format!(
+        "the camera's clock was turned back by at least {} s since the service last saw it",
+        (at_least - now.time_ms) / 1000
+    ))
 }
 
 /// A recording as far as its links have been checked.

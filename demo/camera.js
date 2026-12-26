@@ -1,6 +1,6 @@
 // The recording a camera signed second by second, as a strip: one frame for each second, and
 // what happens to the chain when one of them is altered. All the checking is verify.js.
-import { pieceHashes, toB64, verify } from "./verify.js";
+import { certificates, pieceHashes, toB64, verify } from "./verify.js";
 
 const $ = (id) => document.getElementById(id);
 const make = (tag, props = {}, ...children) => {
@@ -18,7 +18,8 @@ const text = new TextEncoder();
 const bundle = await (await load("bundle.json")).json();
 const [{ item, path, links }] = bundle.items;
 const footage = new Uint8Array(await (await load(path)).arrayBuffer());
-const [logKey, witness, camera] = await Promise.all(["log.pub", "witness.pub", "camera.pub"].map(async (p) => (await (await load(p)).text()).trim()));
+const [logKey, witness, camera, maker] = await Promise.all(["log.pub", "witness.pub", "camera.pub", "tpm-maker.pem"].map(async (p) => (await (await load(p)).text()).trim()));
+const tpmMakers = certificates(maker);
 
 const linkOf = (note) => JSON.parse(note.split("\n")[1]);
 // Every link but the last carries one second; the last, empty, closes the recording.
@@ -84,7 +85,7 @@ async function show(state) {
   const altered = structuredClone(bundle);
   altered.items[0].links = state.links;
   const data = joined(state.pieces);
-  const { findings } = await verify(altered, new Map([[item, data]]), { pinnedKey: logKey, witnesses: [witness], cameras: [camera] });
+  const { findings } = await verify(altered, new Map([[item, data]]), { pinnedKey: logKey, witnesses: [witness], cameras: [camera], tpmMakers });
   const hashes = await pieceHashes(data, state.links);
   if (mine !== turn) return;
 
@@ -132,6 +133,9 @@ async function show(state) {
   $("camera-verdict").classList.toggle("broken", failed.length > 0);
   $("camera-word").textContent = failed.length ? "Broken" : "Intact";
   $("camera-why").textContent = failed.length ? why : `${seconds} seconds, each signed and in order, and the file is second for second what the camera signed.`;
+  // What the chip itself adds, when the recording holds.
+  $("camera-chip").replaceChildren(...findings.filter((f) => f.check === "recording.tpm" || f.check === "recording.clock")
+    .map((f) => make("li", { className: f.status }, make("b", { textContent: f.check === "recording.tpm" ? "Key" : "Clock" }), ` ${f.detail}`)));
 }
 
 const press = (chosen) => {

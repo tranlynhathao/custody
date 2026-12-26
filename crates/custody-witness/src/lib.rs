@@ -2,6 +2,8 @@
 //! cosigns a new checkpoint only when a proof shows that the new tree contains that one. Whoever
 //! holds a log's key can sign any history, but cannot get this signature for a rewritten one.
 
+mod cameras;
+
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -59,6 +61,9 @@ pub struct Witness {
     logs: Vec<VerifierKey>,
     /// One file per log: the size and root last cosigned. Losing it lets a log start over.
     state: Mutex<PathBuf>,
+    /// The TPM makers whose cameras it will try.
+    tpm_makers: Vec<Vec<u8>>,
+    pending: Mutex<cameras::Pending>,
 }
 
 struct Request {
@@ -91,7 +96,15 @@ impl Witness {
             signer,
             logs,
             state: Mutex::new(state),
+            tpm_makers: Vec::new(),
+            pending: Mutex::default(),
         })
+    }
+
+    /// Also try the chips of cameras whose TPM one of these makers certified (DER).
+    pub fn with_tpm_makers(mut self, makers: Vec<Vec<u8>>) -> Self {
+        self.tpm_makers = makers;
+        self
     }
 
     pub fn verifier(&self) -> WitnessKey {
@@ -166,6 +179,8 @@ fn write(path: &std::path::Path, size: u64, root: &Hash) -> std::io::Result<()> 
 pub fn router(witness: Arc<Witness>) -> Router {
     Router::new()
         .route("/add-checkpoint", post(add))
+        .route("/cameras/challenge", post(cameras::challenge))
+        .route("/cameras", post(cameras::admit))
         .route("/health", get(|| async { "ok" }))
         .layer(DefaultBodyLimit::max(16 << 10))
         .with_state(witness)

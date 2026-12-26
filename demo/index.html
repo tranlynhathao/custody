@@ -55,14 +55,15 @@
 </main>
 <section class="camera" id="camera" aria-labelledby="camera-title" hidden>
   <h2 id="camera-title">Signed while it was filmed</h2>
-  <p>A program standing in for a body camera signed each second as it recorded: the hash of that second and of the link before it, with a key of its own. Alter a second afterwards, here or by clicking its picture.</p>
+  <p>A program standing in for a body camera signed each second as it recorded: the hash of that second and of the link before it, with a key that cannot leave its TPM, the security chip. Alter a second afterwards, here or by clicking its picture.</p>
   <ol id="seconds"></ol>
   <div class="verdict" id="camera-verdict" role="status" aria-live="polite">
     <strong id="camera-word">Checking…</strong>
     <span id="camera-why"></span>
   </div>
+  <ul class="chip" id="camera-chip"></ul>
   <div class="cheats" id="camera-attacks"></div>
-  <p class="fine">The camera's key is a file on that computer; a real camera would keep it in a chip. The pictures are one frame of each second, shown to tell them apart, and are not checked.</p>
+  <p class="fine">The chip here is swtpm, a software TPM with a test maker's certificate: it shows the checks, not that a key is safe from someone holding the camera. The pictures are one frame of each second, shown to tell them apart, and are not checked.</p>
 </section>
 </body>
 </html>

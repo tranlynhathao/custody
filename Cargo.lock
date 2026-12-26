@@ -602,9 +602,12 @@ dependencies = [
 name = "custody-core"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "base64 0.22.1",
+ "cfb-mode",
  "ed25519-dalek",
  "hex",
+ "hmac 0.12.1",
  "p256",
  "proptest",
  "rsa",
@@ -634,12 +637,10 @@ dependencies = [
 name = "custody-server"
 version = "0.1.0"
 dependencies = [
- "aes",
  "anyhow",
  "axum",
  "base64 0.22.1",
  "bytes",
- "cfb-mode",
  "clap",
  "custody-core",
  "custody-video",
@@ -648,7 +649,6 @@ dependencies = [
  "ed25519-dalek",
  "futures",
  "hex",
- "hmac 0.12.1",
  "jsonwebtoken",
  "object_store",
  "rand 0.9.5",
@@ -692,6 +692,8 @@ dependencies = [
  "custody-core",
  "hex",
  "rand 0.9.5",
+ "rsa",
+ "serde",
  "sha2 0.10.9",
  "tokio",
 ]
