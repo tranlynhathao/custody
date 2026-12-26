@@ -1,0 +1,42 @@
+# The service under a large case, a long log and many uploads at once (bench/load).
+# Start it by hand or push to the branch load-test.
+name: load
+
+on:
+  push:
+    branches: [load-test]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  load:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 30
+    env:
+      DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+      BIN: ${{ github.workspace }}/target/release
+      WORK: /mnt/load
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg time
+      - run: cargo build --release --locked -p custody-server -p custody-cli --bins --example seed
+      # The second disk of the runner has the room the uploads need.
+      - run: sudo mkdir -p /mnt/load && sudo chown "$USER" /mnt/load && df -h / /mnt && nproc && free -g
+      - run: python3 bench/load/drive.py 10000 1000000 50 200
+      - run: cat /mnt/load/load.md >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        run: tail -50 /mnt/load/server.log || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: load
+          path: /mnt/load/load.md
