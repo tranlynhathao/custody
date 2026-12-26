@@ -200,6 +200,34 @@ test("an area is drawn, moved and resized by dragging, then saved", async () => 
   await context.close();
 });
 
+test("a word pressed in what is said takes its stretch of sound out", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "custody-speech-"));
+  const [voice, video] = [join(scratch, "voice.wav"), join(scratch, "call.mp4")];
+  execFileSync("espeak-ng", ["-s", "140", "-w", voice, "Please call me back at five five five, zero one three four, thank you."]);
+  execFileSync("ffmpeg", ["-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=10:duration=8", "-i", voice,
+    "-c:a", "aac", "-pix_fmt", "yuv420p", "-y", video]);
+  const item = await uploadVideo("call.mp4", readFileSync(video));
+
+  const { context, page, errors } = await open(olga);
+  await page.goto(`${base}/#/item/${item}`);
+  await page.getByRole("button", { name: "Write out what is said" }).click();
+  const suggested = page.locator(".word.suggested").first();
+  await suggested.waitFor({ timeout: 600_000 });
+  await suggested.click();
+  await page.getByLabel("start of stretch 1 in seconds").waitFor();
+  assert.equal(await suggested.getAttribute("aria-pressed"), "true");
+  await page.getByRole("button", { name: /^Take out all \d+ suggested$/ }).or(suggested).first().waitFor();
+  await page.getByRole("button", { name: "Save reviewed areas" }).click();
+  await page.getByText("Reviewed areas saved and recorded").waitFor();
+  const { reviewed } = await (await api(olga, `/api/items/${item}/regions`)).json();
+  const { words } = await (await api(olga, `/api/items/${item}/transcript`)).json();
+  const [span] = reviewed.sound;
+  // The stretch holds a word that was said, with its margin.
+  assert.ok(words.some((w) => Math.abs(span.from - Math.max(0, w.from - 0.3)) < 0.02), JSON.stringify({ span, words }));
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
 test("heads are found, and a stretch of sound picked on the curve is silent in the hidden copy", async () => {
   const scratch = mkdtempSync(join(tmpdir(), "custody-sound-"));
   const source = join(scratch, "talk.mp4");
