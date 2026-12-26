@@ -16,7 +16,8 @@ use custody_server::ledger::{now, Draft};
 use custody_server::retention::Retention;
 use custody_server::store::root_of;
 use custody_server::{App, Config};
-use object_store::local::LocalFileSystem;
+use object_store::{local::LocalFileSystem, path::Path, ObjectStore, PutPayload};
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -126,6 +127,17 @@ async fn main() -> Result<()> {
                 capture: None,
             };
             log.record(&tx, draft("big", Some(&id), "olga", received))
+                .await?;
+            // A thumbnail each, as every video that has been processed has one.
+            let picture = b"not a picture".to_vec();
+            let digest = hex::encode(Sha256::digest(&picture));
+            let path = Path::from(format!("derived/{id}/thumbnail.jpg"));
+            app.chunks.0.put(&path, PutPayload::from(picture)).await?;
+            let made = Event::PreviewMade {
+                preview_sha256: digest.clone(),
+                thumbnail_sha256: digest,
+            };
+            log.record(&tx, draft("big", Some(&id), "service", made))
                 .await?;
             ids.push(id);
         }

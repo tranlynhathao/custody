@@ -33,6 +33,10 @@ jobs:
       # The second disk of the runner has the room the uploads need.
       - run: sudo mkdir -p /mnt/load && sudo chown "$USER" /mnt/load && df -h / /mnt && nproc && free -g
       - run: python3 bench/load/drive.py 10000 1000000 50 200
+      - run: npm ci && npx playwright install --with-deps chromium
+        working-directory: e2e
+      - run: node e2e/large-case.mjs "$BIN/custody-server" /mnt/load/data /mnt/load/store | tee -a /mnt/load/load.md
+        shell: bash
       - run: cat /mnt/load/load.md >> "$GITHUB_STEP_SUMMARY"
       - if: always()
         run: tail -50 /mnt/load/server.log || true
