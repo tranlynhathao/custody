@@ -165,6 +165,8 @@ function uploader(caseId) {
 
 // ---- case ----
 
+const PER_PAGE = 100;
+
 async function casePage(id) {
   const c = await get(`/api/cases/${id}`);
   const lead = c.role === "lead";
@@ -172,10 +174,21 @@ async function casePage(id) {
   const records = me.roles.includes("records");
   const chosen = new Set();
   const recipient = el("input", { placeholder: "recipient, e.g. district court", required: true });
-  const items = el("div", { class: "grid" }, c.items.map((item) => {
+  // A thumbnail is fetched, and so recorded as seen, only once it is on the screen.
+  const pictures = new Map();
+  const onScreen = new IntersectionObserver((entries) => {
+    for (const { isIntersecting, target } of entries) {
+      if (!isIntersecting) continue;
+      onScreen.unobserve(target);
+      blobURL(`/api/items/${pictures.get(target)}/thumbnail`).then((src) => target.replaceChildren(el("img", { src, alt: "" })), () => {});
+    }
+  });
+  cleanup.push(() => onScreen.disconnect());
+  const itemCard = (item) => {
     const picture = el("div", { class: "thumb" }, item.deleted_at ? "deleted" : item.media_type.split("/")[0]);
     if (c.role && !item.deleted_at && item.media_type.startsWith("video/")) {
-      blobURL(`/api/items/${item.id}/thumbnail`).then((src) => picture.replaceChildren(el("img", { src, alt: "" })), () => {});
+      pictures.set(picture, item.id);
+      onScreen.observe(picture);
     }
     return el("div", { class: "item" }, picture,
       el("a", { href: `#/item/${item.id}` }, item.name),
@@ -185,7 +198,17 @@ async function casePage(id) {
         (item.hold_reason || c.hold_reason) && tag("legal hold", "warn"),
         item.deleted_at && tag("deleted", "bad")),
       lead && el("label", {}, el("input", { type: "checkbox", onchange: (e) => (e.target.checked ? chosen.add(item.id) : chosen.delete(item.id)) }), " export"));
-  }));
+  };
+  // A case of thousands of items is shown a page at a time.
+  const items = el("div", { class: "grid" });
+  const more = el("button", { onclick: () => showMore() });
+  const showMore = () => {
+    items.append(...c.items.slice(items.childElementCount, items.childElementCount + PER_PAGE).map(itemCard));
+    const left = c.items.length - items.childElementCount;
+    more.hidden = !left;
+    more.textContent = `Show ${Math.min(PER_PAGE, left)} more of ${left}`;
+  };
+  showMore();
 
   const holdReason = el("input", { placeholder: "reason", required: true });
   const user = el("input", { placeholder: "user", required: true });
@@ -194,7 +217,7 @@ async function casePage(id) {
     el("h1", {}, c.title, " ", el("span", { class: "muted" }, c.id)),
     el("p", {}, tag(c.kind), c.hold_reason && tag(`legal hold: ${c.hold_reason}`, "warn"), el("span", { class: "muted" }, "Opening this page was recorded in the log.")),
     writer && uploader(id),
-    card("Evidence", c.items.length ? items : el("p", { class: "muted" }, "Nothing has been added yet.")),
+    card("Evidence", c.items.length ? [items, more] : el("p", { class: "muted" }, "Nothing has been added yet.")),
     lead && card("Export a bundle",
       el("p", { class: "muted" }, "The bundle holds the chosen files, their history and the proofs. ", el("code", {}, "custody verify"), " checks it offline."),
       el("form", { onsubmit: act(async () => {
