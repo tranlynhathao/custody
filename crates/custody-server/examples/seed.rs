@@ -52,6 +52,7 @@ async fn main() -> Result<()> {
         max_upload: 1 << 30,
         witnesses: Vec::new(),
         witness_quorum: None,
+        transcriber: None,
         cameras: Vec::new(),
         tpm_makers: Vec::new(),
     })
