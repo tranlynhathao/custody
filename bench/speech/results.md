@@ -2,6 +2,8 @@
 
 The service writes out what is said with whisper.cpp v1.9.6 and `base.en`, a person picks words, and the stretch under them is silenced in the copy. [measure.py](measure.py) asks how far off the word times are, whether **another** model still hears a muted word, and what the suggestions miss. It runs the product's own code on GitHub runners ([speech.yml](../../.github/workflows/speech.yml), pushed to branch `speech-bench`).
 
+Those runs built whisper.cpp for the runner's own processor; it is now built for any x86-64 with AVX2, which can change a word here and there.
+
 ```sh
 scripts/whisper.sh whisper base.en small.en
 cargo build --release -p custody-video --example speech

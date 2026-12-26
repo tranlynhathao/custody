@@ -23,7 +23,9 @@ checksum() {
 
 [ -d "$dir/.git" ] || git clone --quiet --depth 1 --branch "$version" https://github.com/ggml-org/whisper.cpp "$dir"
 [ "$(git -C "$dir" rev-parse HEAD)" = "$commit" ] || { echo "$dir is not whisper.cpp at $commit" >&2; exit 1; }
-cmake -S "$dir" -B "$dir/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+# Not for the processor of the machine that builds: the program is moved to others (an image, a
+# cache), and there it would stop on an instruction they lack. On x86-64 it needs AVX2.
+cmake -S "$dir" -B "$dir/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF \
   -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_SERVER=OFF > "$dir/configure.log"
 cmake --build "$dir/build" --target whisper-cli -j 4 > "$dir/build.log" || { tail -50 "$dir/build.log" >&2; exit 1; }
 mkdir -p "$dir/models"

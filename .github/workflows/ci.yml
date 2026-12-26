@@ -33,7 +33,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: target/whisper
-          key: whisper-v1.9.6-base.en-${{ runner.os }}
+          key: whisper-${{ runner.os }}-${{ hashFiles('scripts/whisper.sh') }}
       - run: scripts/whisper.sh target/whisper base.en
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -62,7 +62,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: target/whisper
-          key: whisper-v1.9.6-base.en-${{ runner.os }}
+          key: whisper-${{ runner.os }}-${{ hashFiles('scripts/whisper.sh') }}
       - run: scripts/whisper.sh target/whisper base.en
       - run: cargo build -p custody-server --locked
       - run: npm ci && npx playwright install --with-deps chromium
