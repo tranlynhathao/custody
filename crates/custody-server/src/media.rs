@@ -295,8 +295,11 @@ impl App {
         })
         .await?;
         let db = self.db.get().await?;
+        // Deleted while it was being searched: where people stood must not outlive the file. The
+        // lock on the item makes a deletion that is under way either finish first or wait.
         db.execute(
-            "INSERT INTO regions (item_id, found) VALUES ($1, $2) ON CONFLICT (item_id) DO UPDATE SET found = $2",
+            "INSERT INTO regions (item_id, found) SELECT id, $2 FROM items WHERE id = $1 AND deleted_at IS NULL FOR SHARE \
+             ON CONFLICT (item_id) DO UPDATE SET found = $2",
             &[&item, &serde_json::to_string(&regions)?],
         )
         .await?;
@@ -313,9 +316,10 @@ impl App {
         let words =
             blocking(move || transcriber.words(&source, &work.0, Limits::default())).await?;
         let db = self.db.get().await?;
-        // Deleted while it was being listened to: what was said must not outlive the file.
+        // Deleted while it was being listened to: what was said must not outlive the file. The
+        // lock on the item makes a deletion that is under way either finish first or wait.
         db.execute(
-            "INSERT INTO transcripts (item_id, words) SELECT id, $2 FROM items WHERE id = $1 AND deleted_at IS NULL \
+            "INSERT INTO transcripts (item_id, words) SELECT id, $2 FROM items WHERE id = $1 AND deleted_at IS NULL FOR SHARE \
              ON CONFLICT (item_id) DO UPDATE SET words = $2",
             &[&item, &serde_json::to_string(&words)?],
         )
@@ -492,6 +496,9 @@ pub async fn transcript(
     Path(id): Path<String>,
 ) -> Result<Json<Value>> {
     let item = app.item(&who, &id, Action::ViewContent).await?;
+    if item.deleted_at.is_some() {
+        return Err(Error::NotFound);
+    }
     let db = app.db.get().await?;
     let row = db
         .query_opt("SELECT words FROM transcripts WHERE item_id = $1", &[&id])
@@ -523,6 +530,9 @@ pub async fn regions(
     Path(id): Path<String>,
 ) -> Result<Json<Value>> {
     let item = app.item(&who, &id, Action::ViewContent).await?;
+    if item.deleted_at.is_some() {
+        return Err(Error::NotFound);
+    }
     app.record_view(&who, &item.case, Some(&id), "areas")
         .await?;
     let db = app.db.get().await?;
@@ -588,8 +598,16 @@ pub async fn save_regions(
     let mut db = app.db.get().await?;
     let mut log = app.ledger.writer(&db).await?;
     let tx = log.transaction(&mut db).await?;
-    tx.execute("INSERT INTO regions (item_id, reviewed) VALUES ($1, $2) ON CONFLICT (item_id) DO UPDATE SET reviewed = $2", &[&id, &text])
+    let kept = tx
+        .execute(
+            "INSERT INTO regions (item_id, reviewed) SELECT id, $2 FROM items WHERE id = $1 AND deleted_at IS NULL \
+             ON CONFLICT (item_id) DO UPDATE SET reviewed = $2",
+            &[&id, &text],
+        )
         .await?;
+    if kept == 0 {
+        return Err(Error::NotFound);
+    }
     let event = Event::RegionsSaved { sha256 };
     log.record(
         &tx,

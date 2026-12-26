@@ -76,6 +76,23 @@ async fn deletion_waits_for_retention_and_hold_then_leaves_a_signed_gap() {
             .status,
         StatusCode::NOT_FOUND
     );
+    // Nothing worked out from the video is served either, not even a row left behind.
+    s.sql
+        .execute(
+            "INSERT INTO transcripts (item_id, words) VALUES ($1, '[]')",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    for kind in ["transcript", "regions"] {
+        let path = format!("{item}/{kind}");
+        let status = s.call("GET", &path, "vic", None).await.status;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{kind}");
+    }
+    let areas = Some(json!({ "tracks": [] }));
+    let path = format!("{item}/regions");
+    let status = s.call("PUT", &path, "olga", areas).await.status;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     let (bundle, files) = s.export("c1", &[&id]).await;
     assert!(files.is_empty());
     let report = check(&bundle, &files, None);
