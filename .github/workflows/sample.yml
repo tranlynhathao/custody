@@ -43,7 +43,7 @@ jobs:
           target/debug/custody-server serve &
           up http://127.0.0.1:8080/health
           kill %1 && wait %1 || true
-          target/debug/custody-witness --log "$CUSTODY_DATA/log.pub" &
+          target/debug/custody-witness --log "$CUSTODY_DATA/log.pub" --tpm-ca "$TPM_CA" &
           up http://127.0.0.1:8090/health
           target/debug/custody-server serve --witness "http://127.0.0.1:8090 $(cat "$WITNESS_DATA/witness.pub")" &
           up http://127.0.0.1:8080/health

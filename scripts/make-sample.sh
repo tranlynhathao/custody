@@ -81,7 +81,8 @@ record=${CUSTODY_RECORD:-cargo run -q -p custody-record --}
 tpm=${TPM:?set TPM to the TCTI of a TPM whose maker the running service trusts}
 maker=${TPM_CA:?set TPM_CA to the certificate of that maker}
 camera_key=$work/camera.key
-camera=$($record enrol --server "$url" --token "$sam" --tpm "$tpm" --name camera.example/unit-7 --key "$camera_key")
+witness_url=${WITNESS_URL:-http://127.0.0.1:8090}
+camera=$($record enrol --server "$url" --witness "$witness_url" --token "$sam" --tpm "$tpm" --name camera.example/unit-7 --key "$camera_key")
 item=$($record record --server "$url" --token "$olga" --key "$camera_key" --case 2026-0412 \
   --name unit-7-camera.ts --spool "$work/spool" --source demo/footage/park.mp4 | awk '/received as item/ {print $NF}')
 wait_for "$item" preview
