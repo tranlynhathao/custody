@@ -15,7 +15,7 @@ use std::time::Duration;
 const FORMATS: &str = "mov,matroska,webm,avi,mpegts,mpeg,flv,asf";
 const CODECS: &str =
     "h264,hevc,vp8,vp9,av1,libdav1d,mpeg4,mpeg2video,mpeg1video,mjpeg,h263,wmv3,vc1,\
-aac,mp3,mp2,ac3,opus,vorbis,flac,pcm_s16le,pcm_s16be,pcm_u8,pcm_mulaw,pcm_alaw,adpcm_ima_wav";
+aac,mp3,mp3float,mp2,mp2float,ac3,opus,vorbis,flac,pcm_s16le,pcm_s16be,pcm_u8,pcm_mulaw,pcm_alaw,adpcm_ima_wav";
 
 pub const MAX_PIXELS: u64 = 4096 * 2304;
 pub const MAX_SECONDS: f64 = 4.0 * 3600.0;

@@ -247,3 +247,29 @@ fn sound_that_cannot_be_edited_is_never_copied_past_a_requested_cut() {
     );
     assert!(!target.exists());
 }
+
+#[test]
+fn mp3_sound_is_read() {
+    let dir = work("mp3");
+    let source = dir.join("in.mkv");
+    let status = Command::new("ffmpeg")
+        .args(["-loglevel", "error", "-f", "lavfi", "-i"])
+        .arg("testsrc=size=320x240:rate=10:duration=1")
+        .args(["-f", "lavfi", "-i", "sine=duration=1", "-c:a", "libmp3lame"])
+        .args(["-pix_fmt", "yuv420p", "-y"])
+        .arg(&source)
+        .status()
+        .expect("ffmpeg is installed");
+    assert!(status.success());
+    let audio = probe(&source)
+        .unwrap()
+        .audio
+        .expect("the sound can be edited");
+    let mut heard = 0;
+    samples(&source, audio, Limits::default(), |piece| {
+        heard += piece.len();
+        Ok(())
+    })
+    .unwrap();
+    assert!(heard > 30_000, "{heard}");
+}
