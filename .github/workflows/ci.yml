@@ -34,7 +34,7 @@ jobs:
         with:
           path: target/whisper
           key: whisper-v1.9.6-base.en-${{ runner.os }}
-      - run: scripts/whisper.sh target/whisper v1.9.6 base.en
+      - run: scripts/whisper.sh target/whisper base.en
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked -- --include-ignored
@@ -63,7 +63,7 @@ jobs:
         with:
           path: target/whisper
           key: whisper-v1.9.6-base.en-${{ runner.os }}
-      - run: scripts/whisper.sh target/whisper v1.9.6 base.en
+      - run: scripts/whisper.sh target/whisper base.en
       - run: cargo build -p custody-server --locked
       - run: npm ci && npx playwright install --with-deps chromium
         working-directory: e2e

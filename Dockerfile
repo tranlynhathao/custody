@@ -10,7 +10,7 @@ RUN cargo build --release --locked -p custody-server -p custody-witness
 FROM debian:bookworm-slim AS whisper
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates cmake curl g++ git make
 COPY scripts/whisper.sh .
-RUN ./whisper.sh /whisper v1.9.6 base.en
+RUN ./whisper.sh /whisper base.en
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg libgomp1 && rm -rf /var/lib/apt/lists/*
