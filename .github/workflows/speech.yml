@@ -1,0 +1,42 @@
+# Measures taking out sound by chosen words (bench/speech): how far off the word times are,
+# whether another model still hears a muted word, and what the suggestions miss.
+# Start it by hand or push to the branch speech-bench.
+name: speech
+
+on:
+  push:
+    branches: [speech-bench]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  WHISPER_VERSION: v1.9.6
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [timing, muting, names, synthetic]
+    env:
+      WHISPER: ${{ github.workspace }}/target/whisper/build/bin/whisper-cli
+      MODELS: ${{ github.workspace }}/target/whisper/models
+      SPEECH: ${{ github.workspace }}/target/release/examples/speech
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - run: scripts/whisper.sh target/whisper "$WHISPER_VERSION" base.en small.en
+      - run: cargo build --release --locked -p custody-video --example speech
+      - if: matrix.part == 'muting'
+        run: pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu && pip install transformers==4.57.3
+      - run: python3 bench/speech/measure.py ${{ matrix.part }} | tee ${{ matrix.part }}.md && cat ${{ matrix.part }}.md >> "$GITHUB_STEP_SUMMARY"
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: speech-${{ matrix.part }}
+          path: ${{ matrix.part }}.md

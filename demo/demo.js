@@ -104,6 +104,7 @@ const viewed = (what, item) =>
     history: `read the history of ${thing(item)}`,
     case: "opened the case page",
     areas: "looked at the areas to hide",
+    transcript: "read what is said",
     log: "read the whole log",
     "export bundle": `downloaded ${thing(item)} in the export`,
   })[what] ?? `read ${what.startsWith("content") ? thing(item) : what}`;

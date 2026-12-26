@@ -7,6 +7,7 @@ mod net;
 pub mod person;
 pub mod plate;
 pub mod redact;
+pub mod speech;
 pub mod text;
 pub mod track;
 

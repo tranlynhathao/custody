@@ -110,6 +110,11 @@ CREATE TABLE IF NOT EXISTS regions (
     found TEXT,
     reviewed TEXT
 );
+-- What a speech model heard, with when each word was said.
+CREATE TABLE IF NOT EXISTS transcripts (
+    item_id TEXT PRIMARY KEY REFERENCES items,
+    words TEXT NOT NULL
+);
 
 -- Which instance is doing a job or writing an upload, so that another can tell when it died.
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS instance TEXT;
