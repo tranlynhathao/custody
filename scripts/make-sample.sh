@@ -75,9 +75,13 @@ node scripts/rebuild-log.mjs demo/sample-log/bundle.json demo/sample/bundle.json
 echo "original $item, hidden copy $copy, $(jq '.tracks | length' "$work/areas.json") areas, sound out from $from to $to s"
 
 # A second recording, made by the camera stand-in and signed second by second while it "films"
-# the same footage. Its export is a sample of its own.
+# the same footage, with a key inside a TPM (here swtpm, a software one). Its export is a sample
+# of its own.
 record=${CUSTODY_RECORD:-cargo run -q -p custody-record --}
-camera_key=${CAMERA_KEY:?set CAMERA_KEY to the key of a camera the running service knows}
+tpm=${TPM:?set TPM to the TCTI of a TPM whose maker the running service trusts}
+maker=${TPM_CA:?set TPM_CA to the certificate of that maker}
+camera_key=$work/camera.key
+camera=$($record enrol --server "$url" --token "$sam" --tpm "$tpm" --name camera.example/unit-7 --key "$camera_key")
 item=$($record record --server "$url" --token "$olga" --key "$camera_key" --case 2026-0412 \
   --name unit-7-camera.ts --spool "$work/spool" --source demo/footage/park.mp4 | awk '/received as item/ {print $NF}')
 wait_for "$item" preview
@@ -89,7 +93,8 @@ cp "$work/camera/bundle.json" demo/sample-camera/
 cp "$work/camera/content/$item" demo/sample-camera/content/
 cp "$data/log.pub" demo/sample-camera/log.pub
 cp "$witness/witness.pub" demo/sample-camera/witness.pub
-cp "${CAMERA_PUB:?set CAMERA_PUB to the public half of the camera key}" demo/sample-camera/camera.pub
+printf '%s\n' "$camera" >demo/sample-camera/camera.pub
+cp "$maker" demo/sample-camera/tpm-maker.pem
 # One picture of each second, for the page to show. It is not evidence and nothing checks it.
 ffmpeg -loglevel error -y -i "$work/camera/content/$item" -vf 'fps=1:round=down,scale=160:-2,tile=8x1' \
   -frames:v 1 -q:v 4 demo/sample-camera/seconds.jpg

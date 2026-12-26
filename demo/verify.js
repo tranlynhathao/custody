@@ -101,7 +101,7 @@ async function signatureOf(note, verifier, kind) {
   const split = note.lastIndexOf("\n\n");
   if (split < 0 || !note.endsWith("\n")) throw new Error("malformed signed note");
   const signed = note.slice(0, split + 1);
-  const id = await keyId(verifier.name, kind, verifier.raw);
+  const id = verifier.tpm ? verifier.id : await keyId(verifier.name, kind, verifier.raw);
   for (const line of note.slice(split + 2).split("\n").slice(0, -1)) {
     const m = /^\u2014 (\S+) (\S+)$/.exec(line);
     if (!m) throw new Error("malformed signed note");
@@ -152,10 +152,14 @@ const EVENTS = {
   hold_set: { reason: str },
   hold_released: { reason: str },
   deleted: { reason: str, root: str },
+  camera_enrolled: { camera: str, ek_certificate_sha256: str },
 };
 // What a camera signed goes with a file that was received, and with nothing else.
 const CAPTURE = { camera: str, head: str, seconds: uint, closed: (v) => typeof v === "boolean" };
-const eventShape = (e) => ({ type: str, ...EVENTS[e.type], ...(e.type === "received" && "capture" in e ? { capture: CAPTURE } : {}) });
+const READING = { time_ms: uint, clock: uint, resets: uint };
+const TPM = { ek_certificate: str, attestation_key: str, camera_key: str, certify: str, signature: str, before: READING };
+const captureShape = (c) => (c && "tpm" in c ? { ...CAPTURE, tpm: TPM } : CAPTURE);
+const eventShape = (e) => ({ type: str, ...EVENTS[e.type], ...(e.type === "received" && "capture" in e ? { capture: captureShape(e.capture) } : {}) });
 const ENTRY = {
   v: (v) => v === 1, seq: uint, time: str, actor: str, case: str, item: optional, n: uint, prev: optional,
   event: (e) => !!e && Object.hasOwn(EVENTS, e.type) && shaped(e, eventShape(e)),
@@ -184,15 +188,204 @@ export function decodeEntry(data) {
 const CAMERA = "custody-camera/v1\n";
 const LINK = { recording: str, seq: uint, time_ms: uint, size: uint, sha256: str, prev: optional, last: (v) => typeof v === "boolean" };
 
+// The signature type of a TPM's time attestation: 0xff and a name, as C2SP signed note allows.
+const TPM_TYPE = Uint8Array.of(0xff, ...text.encode("tpm2-time/v1\n"));
+const ecdsa = { name: "ECDSA", namedCurve: "P-256" };
+const p256 = (point) => crypto.subtle.importKey("raw", point, ecdsa, false, ["verify"]);
+const signedP256 = async (key, signature, message) =>
+  signature.length === 64 && crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, signature, message);
+
+/** A camera's key: one kept as a file (Ed25519) or one inside a TPM (ECDSA P-256). */
+export async function parseCameraKey(encoded) {
+  const [name, id, ...rest] = encoded.trim().split("+");
+  const data = b64(rest.join("+"));
+  if (data[0] !== 0xff) return parseKey(encoded);
+  const point = data.slice(TPM_TYPE.length);
+  const hash = await sha256(text.encode(name), Uint8Array.of(10), data);
+  if (!name || /\s/.test(name) || point.length !== 65 || !same(data.slice(0, TPM_TYPE.length), TPM_TYPE) || id !== hex(hash.slice(0, 4))) {
+    throw new Error("malformed verifier key");
+  }
+  return { tpm: true, name, point, id: hash.slice(0, 4), key: await p256(point) };
+}
+
+/** Reads the fields a TPM writes; every method throws past the end. */
+function reader(bytes) {
+  let at = 0;
+  const take = (n) => {
+    if (at + n > bytes.length) throw new Error("cut short");
+    return bytes.subarray(at, (at += n));
+  };
+  const number = (n) => Number(take(n).reduce((v, b) => (v << 8n) | BigInt(b), 0n));
+  return {
+    u8: () => number(1),
+    u16: () => number(2),
+    u32: () => number(4),
+    u64: () => number(8),
+    sized: () => take(number(2)),
+    expect: (value) => {
+      if (number(2) !== value) throw new Error("not the kind expected");
+    },
+    end: () => at === bytes.length,
+  };
+}
+
+function clockOf(r) {
+  const clock = { clock: r.u64(), resets: r.u32(), restarts: r.u32() };
+  const safe = r.u8();
+  if (safe > 1) throw new Error("not a clock");
+  return { ...clock, safe: safe === 1 };
+}
+
+/** A TPMS_ATTEST: the time, or that a key is in the same TPM. */
+function attestOf(bytes) {
+  const r = reader(bytes);
+  if (r.u32() !== 0xff544347) throw new Error("not made by a TPM");
+  const kind = r.u16();
+  r.sized();
+  const extra = r.sized();
+  const clock = clockOf(r);
+  r.u64();
+  let certified;
+  if (kind === 0x8017) {
+    certified = r.sized();
+    r.sized();
+  } else if (kind === 0x8019) {
+    r.u64();
+    clockOf(r);
+    r.u64();
+  } else throw new Error("not an attestation used here");
+  if (!r.end()) throw new Error("longer than it should be");
+  return { extra, clock, certified };
+}
+
+/** The public area of an ECDSA P-256 key, and whether it can leave its TPM. */
+function publicOf(area) {
+  const r = reader(area);
+  r.expect(0x23);
+  r.expect(0x0b);
+  const attributes = r.u32();
+  r.sized();
+  r.expect(0x10);
+  r.expect(0x18);
+  r.expect(0x0b);
+  r.expect(3);
+  r.expect(0x10);
+  const [x, y] = [r.sized(), r.sized()];
+  if (x.length > 32 || y.length > 32 || !r.end()) throw new Error("not a public area");
+  const point = new Uint8Array(65);
+  point[0] = 4;
+  point.set(x, 33 - x.length);
+  point.set(y, 65 - y.length);
+  // fixedTPM, fixedParent, sensitiveDataOrigin, restricted, sign; never decrypt.
+  const wanted = 0x50032;
+  return { point, stays: (attributes & wanted) === wanted && !(attributes & 0x20000) };
+}
+
+/** The text of a link and the TPM's clock beside it, if the camera signed; otherwise null. */
+async function openSigned(note, camera) {
+  if (!camera.tpm) {
+    const { signed, data } = await signatureOf(note, camera, LOG);
+    return (await crypto.subtle.verify("Ed25519", camera.key, data, text.encode(signed))) ? { signed } : null;
+  }
+  const { signed, data } = await signatureOf(note, camera, null);
+  const length = (data[0] << 8) | data[1];
+  const [attest, signature] = [data.slice(2, 2 + length), data.slice(2 + length)];
+  if (attest.length !== length || !(await signedP256(camera.key, signature, attest))) return null;
+  const { extra, clock, certified } = attestOf(attest);
+  return !certified && same(extra, await sha256(text.encode(signed))) ? { signed, clock } : null;
+}
+
 /** A link is a note signed by the camera, in one exact encoding. Null for anything else. */
 export async function openLink(note, camera) {
   try {
-    const { signed, data } = await signatureOf(note, camera, LOG);
-    if (!(await crypto.subtle.verify("Ed25519", camera.key, data, text.encode(signed)))) return null;
+    const opened = await openSigned(note, camera);
+    if (!opened) return null;
+    const { signed, clock } = opened;
     if (!signed.startsWith(CAMERA) || !signed.endsWith("\n")) return null;
     const line = signed.slice(CAMERA.length, -1);
     const link = JSON.parse(line);
-    return shaped(link, LINK) && JSON.stringify(link) === line ? link : null;
+    return shaped(link, LINK) && JSON.stringify(link) === line ? { ...link, clock } : null;
+  } catch {
+    return null;
+  }
+}
+
+const SLACK_MS = 2000;
+
+/** Why two readings in one recording cannot both be true, if they cannot. */
+function apart([then, a], [now, b]) {
+  if (a.resets !== b.resets || a.restarts !== b.restarts || b.clock < a.clock) return "the TPM started again in the middle of the recording";
+  const [wall, chip] = [now - then, b.clock - a.clock];
+  return Math.abs(wall - chip) > SLACK_MS + Math.floor(chip / 100) * 15
+    ? `the camera's clock moved ${Math.trunc(wall / 1000)} s while its TPM counted ${Math.trunc(chip / 1000)} s` : null;
+}
+
+/** Whether a reading shows the camera's clock turned back since an earlier one. */
+function turnedBack(earlier, now) {
+  if (now.clock < earlier.clock) return null;
+  const passed = now.clock - earlier.clock;
+  const atLeast = earlier.time_ms + passed - Math.floor(passed / 100) * 15;
+  return now.time_ms + SLACK_MS < atLeast
+    ? `the camera's clock was turned back by at least ${Math.floor((atLeast - now.time_ms) / 1000)} s since the service last saw it` : null;
+}
+
+// ---- The maker's certificate ----
+
+/** One DER value: its tag, contents, the whole of it and what follows. */
+function der(data) {
+  let [tag, length] = [data[0], data[1]];
+  let at = 2;
+  if (length & 0x80) {
+    const digits = length & 0x7f;
+    if (!digits || digits > 3) throw new Error("not DER");
+    length = 0;
+    for (let i = 0; i < digits; i++) length = (length << 8) | data[at++];
+  }
+  if (length === undefined || at + length > data.length) throw new Error("not DER");
+  return { tag, contents: data.subarray(at, at + length), whole: data.subarray(0, at + length), rest: data.subarray(at + length) };
+}
+
+const tagged = (data, tag) => {
+  const value = der(data);
+  if (value.tag !== tag) throw new Error("not the certificate expected");
+  return value;
+};
+const RSA_SHA256 = Uint8Array.of(0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b);
+
+function certificateOf(data) {
+  const outer = tagged(data, 0x30);
+  const body = tagged(outer.contents, 0x30);
+  const algorithm = tagged(body.rest, 0x30);
+  const bits = tagged(algorithm.rest, 3).contents;
+  const first = der(body.contents);
+  let rest = first.rest;
+  for (let i = 0; i < (first.tag === 0xa0 ? 5 : 4); i++) rest = der(rest).rest;
+  return { signed: body.whole, algorithm: tagged(algorithm.contents, 6).contents, signature: bits.subarray(1), publicKey: tagged(rest, 0x30).whole };
+}
+
+/** The certificates of a PEM file. */
+export const certificates = (pem) => pem.split("-----BEGIN CERTIFICATE-----").slice(1).map((block) => b64(block.split("-----END")[0].replace(/\s/g, "")));
+
+async function signedBy(certificate, issuer) {
+  try {
+    const made = certificateOf(certificate);
+    const key = await crypto.subtle.importKey("spki", certificateOf(issuer).publicKey, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
+    return same(made.algorithm, RSA_SHA256) && (await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, made.signature, made.signed));
+  } catch {
+    return false;
+  }
+}
+
+/** The endorsement certificate, if the evidence shows that `camera` cannot leave its TPM. */
+async function certifiedBy(evidence, camera) {
+  try {
+    const [certificate, attestation, key, certify, signature] =
+      ["ek_certificate", "attestation_key", "camera_key", "certify", "signature"].map((f) => b64(evidence[f]));
+    const [attester, held, statement] = [publicOf(attestation), publicOf(key), attestOf(certify)];
+    const name = Uint8Array.of(0, 0x0b, ...(await sha256(key)));
+    const sound = attester.stays && held.stays && same(held.point, camera.point) && !!statement.certified &&
+      same(statement.certified, name) && (await signedP256(await p256(attester.point), signature, certify));
+    return sound ? certificate : null;
   } catch {
     return null;
   }
@@ -209,6 +402,12 @@ async function pushLink(chain, note, camera) {
   if (link.prev !== (n > 0 ? chain.head : null)) return "does not follow the link before it";
   if (link.last !== (link.size === 0)) return "closes the recording with footage, or is empty without closing it";
   if (n === 0) chain.recording = link.recording;
+  if (link.clock) {
+    chain.first ??= { time_ms: link.time_ms, clock: link.clock.clock, resets: link.clock.resets };
+    chain.unsafe ||= !link.clock.safe;
+    if (!chain.wrong && chain.newest) chain.wrong = apart(chain.newest, [link.time_ms, link.clock]);
+    chain.newest = [link.time_ms, link.clock];
+  }
   chain.hashes.push(link.sha256);
   chain.bytes += link.size;
   chain.closed = link.last;
@@ -255,7 +454,7 @@ export async function contentRoot(data, chunkSize) {
 const fileRecord = (history) => history?.find(({ e }) => e.event.file)?.e.event.file;
 
 /** `files` is a Map from item id to the bytes found under content/. */
-export async function verify(bundle, files, { pinnedKey, seen, witnesses = [], quorum, cameras = [] } = {}) {
+export async function verify(bundle, files, { pinnedKey, seen, witnesses = [], quorum, cameras = [], tpmMakers = [] } = {}) {
   const findings = [];
   const add = (status, check, detail) => findings.push({ status, check, detail });
   const check = (ok, name, pass, fail) => add(ok ? "pass" : "fail", name, ok ? pass : fail);
@@ -486,14 +685,26 @@ export async function verify(bundle, files, { pinnedKey, seen, witnesses = [], q
     }
     let camera;
     try {
-      camera = await parseKey(capture.camera);
+      camera = await parseCameraKey(capture.camera);
     } catch {
       return add("fail", "recording.camera", "the log names a malformed camera key");
     }
-    if (!cameras.length) add("note", "recording.camera", `signed by ${camera.name}, the key the service recorded: give the camera's key to check it`);
+    const kind = camera.tpm ? "a key held in a TPM" : "a key kept as a file";
+    if (!cameras.length) add("note", "recording.camera", `signed by ${camera.name}, ${kind}, as the service recorded: give the camera's key to check it`);
     else check(cameras.some((k) => k.trim() === capture.camera), "recording.camera",
-      `signed by ${camera.name}, a camera you name`, `signed by ${camera.name}, which is none of your cameras`);
-    const chain = { recording: "", hashes: [], bytes: 0, closed: false, head: "" };
+      `signed by ${camera.name}, ${kind}, a camera you name`, `signed by ${camera.name}, which is none of your cameras`);
+    if (camera.tpm) {
+      const certificate = capture.tpm ? await certifiedBy(capture.tpm, camera) : null;
+      if (!certificate) add("fail", "recording.tpm", "nothing shows that the camera's key is in a TPM");
+      else if (!tpmMakers.length) add("note", "recording.tpm", "certified by an attestation key: give the TPM maker's certificate to check the chip");
+      else {
+        let trusted = false;
+        for (const maker of tpmMakers) trusted ||= await signedBy(certificate, maker);
+        check(trusted, "recording.tpm", "a key that cannot leave its TPM, and the TPM is from a maker you name",
+          "the TPM's certificate is not signed by a maker you name");
+      }
+    }
+    const chain = { recording: "", hashes: [], bytes: 0, closed: false, head: "", first: null, newest: null, wrong: null, unsafe: false };
     for (const [second, note] of links.entries()) {
       const why = await pushLink(chain, note, camera);
       if (why) return add("fail", "recording.chain", `link ${second} of ${id} ${why}`);
@@ -503,6 +714,12 @@ export async function verify(bundle, files, { pinnedKey, seen, witnesses = [], q
       return add("fail", "recording.chain", `${id} has ${seconds} signed seconds, not the ${capture.seconds} the service received`);
     }
     add("pass", "recording.chain", `${seconds} seconds, each signed and in order`);
+    if (camera.tpm && chain.first) {
+      const wrong = chain.wrong ?? (capture.tpm ? turnedBack(capture.tpm.before, chain.first) : null);
+      if (wrong) add("fail", "recording.clock", wrong);
+      else if (chain.unsafe) add("note", "recording.clock", "the TPM had lost power without warning: its clock cannot vouch for the time");
+      else add("pass", "recording.clock", "the camera's clock kept with its TPM's");
+    }
     if (!chain.closed) add("note", "recording.closed", `the camera never closed it: ${seconds} seconds are proven, what followed is unknown`);
     const data = files.get(id);
     if (data) {

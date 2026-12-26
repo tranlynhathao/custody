@@ -29,17 +29,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg jq bc espeak-ng
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg jq bc espeak-ng swtpm swtpm-tools tpm2-tools
       - run: cargo build --locked -p custody-server -p custody-witness -p custody-cli -p custody-record
       - name: Make the samples
         run: |
           set -euo pipefail
           up() { timeout 60 sh -c "until curl -sf $1; do sleep 0.3; done"; }
-          # The camera has a key of its own, which the service is given.
+          # The camera's TPM, with a certificate from a maker the service is told to trust.
           mkdir -p target/sample
-          export CAMERA_KEY="$PWD/target/sample/camera.key" CAMERA_PUB="$PWD/target/sample/camera.pub"
-          target/debug/custody-record keygen --name camera.example/unit-7 --key "$CAMERA_KEY" >"$CAMERA_PUB"
-          export CUSTODY_CAMERA="$CAMERA_PUB" CUSTODY_RECORD=target/debug/custody-record
+          export TPM="$(scripts/swtpm.sh target/sample/tpm 2321)" TPM_CA="$PWD/target/sample/tpm/ca.pem"
+          export CUSTODY_TPM_CA="$TPM_CA" CUSTODY_RECORD=target/debug/custody-record
           # The first start only creates the log's key, which the witness has to know.
           target/debug/custody-server serve &
           up http://127.0.0.1:8080/health
