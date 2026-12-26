@@ -71,7 +71,7 @@ def librispeech(split, count):
             tar.extractall(WORK, filter="data")
     zipped = fetch(ALIGNMENTS, "alignments.zip")
     with zipfile.ZipFile(zipped) as z:
-        names = {Path(n).stem: n for n in z.namelist() if n.endswith(".TextGrid") and f"/{split}/" in n}
+        names = {Path(n).stem: n for n in z.namelist() if n.startswith(f"{split}/") and n.endswith(".TextGrid")}
         flacs = sorted((WORK / "LibriSpeech" / split).rglob("*.flac"))
         random.Random(SEED).shuffle(flacs)
         chosen = []
@@ -97,16 +97,12 @@ def seconds_of(path):
     return float(out.stdout)
 
 
-def matroska(source, target, video=False):
-    """The sound unchanged in a container the service reads; with a black picture for muting."""
+def matroska(source, target):
+    """The sound unchanged, beside a small black picture: the service reads videos."""
     if not target.exists():
         target.parent.mkdir(parents=True, exist_ok=True)
-        if video:
-            picture = ["-f", "lavfi", "-t", f"{seconds_of(source) + 1:.2f}", "-i", "color=black:s=64x64:r=5"]
-            codec = ["-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "copy"]
-        else:
-            picture, codec = [], ["-map", "0:a", "-c:a", "copy"]
-        run("ffmpeg", "-v", "error", *picture, "-i", source, *codec, target)
+        run("ffmpeg", "-v", "error", "-f", "lavfi", "-t", f"{seconds_of(source) + 1:.2f}", "-i", "color=black:s=64x64:r=2",
+            "-i", source, "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "copy", target)
     return target
 
 
@@ -224,7 +220,7 @@ COMMON = set("that with have this from they were which their there would about c
 
 def muting():
     utterances = librispeech("test-clean", 400)
-    files = [matroska(flac, WORK / "test" / f"{name}.mkv", video=True) for name, flac, _ in utterances]
+    files = [matroska(flac, WORK / "test" / f"{name}.mkv") for name, flac, _ in utterances]
     written = product(files, WORK / "test-said")
     rng = random.Random(SEED)
     chosen, jobs = [], []
